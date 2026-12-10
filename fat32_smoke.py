@@ -6,6 +6,7 @@ import subprocess
 import time
 from pathlib import Path
 
+from card_smoke import parse_commands
 from make_test_sd import FAT_COUNT, PARTITION_START, RESERVED, SECTOR, create, fat_sectors
 
 
@@ -59,8 +60,32 @@ def main() -> None:
         names = root_names(image)
         if not expected <= names:
             raise RuntimeError(f"stock {machine} did not create FAT32 folders: {names}")
+        trace = args.out_dir / f"{machine}-stock-reboot.trace"
+        trace.unlink(missing_ok=True)
+        reboot_cmd = cmd + ["-trace", f"enable=sdhci_send_command,file={trace}"]
+        with (args.out_dir / f"{machine}-stock-reboot.log").open("w") as log:
+            proc = subprocess.Popen(reboot_cmd, stdout=subprocess.DEVNULL, stderr=log)
+            try:
+                deadline = time.monotonic() + 30
+                while time.monotonic() < deadline and proc.poll() is None:
+                    if trace.exists() and parse_commands(trace).count(17) >= 10:
+                        break
+                    time.sleep(0.2)
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+        reads = parse_commands(trace).count(17) if trace.exists() else 0
+        if reads < 10 or not expected <= root_names(image):
+            raise RuntimeError(f"stock {machine} failed to read populated card on reboot: "
+                               f"{reads} CMD17 reads, {root_names(image)}")
         print(f"Stock {machine} mounted FAT32 and created: "
-              + ", ".join(sorted(name.decode().strip() for name in expected)))
+              + ", ".join(sorted(name.decode().strip() for name in expected))
+              + f"; reboot read {reads} sectors")
 
 
 if __name__ == "__main__":

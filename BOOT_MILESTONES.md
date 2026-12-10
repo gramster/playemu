@@ -82,12 +82,13 @@ ADMA transfers and issue CMD17 and CMD24. `make -C emulator fat32-smoke` gives
 each stock image a fresh, writable 64 MiB MBR/FAT32 card and verifies that it
 creates `FIRMWARE`, `SAMPLES`, and `PROJECTS` in the root directory. Play+ also
 creates `PATCHES`. All three have therefore mounted and written to emulated
-media.
+media. The same check reboots each image against its populated card and
+observes at least ten CMD17 reads while preserving the root directories.
 
 ## Next checkpoints
 
-1. Check sustained card reads and writes, including rebooting against the
-   directories each stock image created.
+1. Check sustained card reads and writes through the main UI, beyond startup
+   directory creation and a successful second boot.
 2. Complete the EVE command interpreter, verify display lists, and render a
    headless frame for each board.
 3. Model live control inputs and subsequent UI frames.

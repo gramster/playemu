@@ -53,7 +53,8 @@ selected with `-drive if=sd,format=raw,file=<image>`; without a drive, the
 fast no-card placeholder remains in use. All three stock images initialize
 the card and reach CMD17. `make -C emulator fat32-smoke` generates separate
 writable MBR/FAT32 cards and verifies that all three images create
-`FIRMWARE`, `SAMPLES`, and `PROJECTS`; Play+ also creates `PATCHES`.
+`FIRMWARE`, `SAMPLES`, and `PROJECTS`; Play+ also creates `PATCHES`. The check
+then reboots each image against its populated card and observes sector reads.
 
 The `play-k66` skeleton maps 2 MiB flash, 64 KiB lower SRAM, 192 KiB upper
 SRAM, 32 MiB external SDRAM, and the K66 peripheral window. The RT machines

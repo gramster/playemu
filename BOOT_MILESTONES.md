@@ -18,12 +18,16 @@ validates it from locally supplied update files.
 The `play-k66` QEMU machine executes the stock reset vector. The first
 deterministic trace includes writes of `0xc520` and `0xd928` to WDOG unlock at
 `0x4005200e`. Its MCG, SMC, oscillator, and FTFE ready bits are now modeled
-enough for the stock image to configure I2C0. A byte-register model supplies
-the transfer and interrupt flags, and the image proceeds past its I2C0 status
-poll to configure a DMA transfer into a DSPI register at `0x4002f022`.
-`make -C emulator smoke` checks the watchdog, I2C0 enable, and DMA descriptor
-markers. K66 remains waiting for DMA completion; attached I2C devices and the
-DSPI transfer are not yet modeled.
+enough for the stock image to configure I2C0 and I2C2. A byte-register
+model supplies transfer flags and receive clocking. K66 programs audio eDMA
+channel 1 into I2S0 TDR0 at `0x4002f022`; a 44.1 kHz half-buffer timer
+advances the source address and raises IRQ1. The stock handler runs. The image
+then writes the SGTL5000 initialization sequence on I2C0 and accesses I2C2
+targets at addresses `0x34` and `0x28`. Both ADCs complete calibration and
+ADC1 produces conversion-ready status. `make -C emulator smoke` checks the
+watchdog, both I2C controllers, first audio IRQ, codec write, and ADC1
+conversion. These are boot checkpoints; I2C target register contents, audio
+samples, ADC values, and EVE pixels remain incomplete.
 
 The `play-rt` and `play-plus` QEMU machines execute their own stock reset
 vectors and watchdog unlocks. Play+ copies a nonempty section into ITCM at
@@ -40,8 +44,8 @@ screen pixels, input behavior, SD contents, audio, or device timing.
 
 ## Next checkpoints
 
-1. Model the K66 DMA/DSPI completion path and attached I2C devices, then drive
-   the image to display initialization and its first EVE swap.
+1. Model K66 I2C target registers and SPI2/EVE, then drive the image to its
+   first EVE swap.
 2. Verify RT/Play+ EVE display lists and render a headless frame for each.
 3. Model SD transactions, live control inputs, and subsequent UI frames.
 4. Once the panel devices exist, use the same display and LED state as the

@@ -13,10 +13,28 @@
 #include "hw/core/qdev-properties.h"
 #include "hw/misc/unimp.h"
 #include "hw/core/sysbus.h"
+#include "hw/core/irq.h"
 #include "qemu/units.h"
 #include "qemu/timer.h"
 #include "qemu/log.h"
 #include "system/address-spaces.h"
+
+typedef struct PlayK66I2CBus {
+    MemoryRegion mr;
+    unsigned index;
+    uint8_t regs[12];
+    uint8_t status;
+    unsigned tx_count;
+    unsigned enable_count;
+    unsigned status_read_count;
+} PlayK66I2CBus;
+
+typedef struct PlayK66ADC {
+    MemoryRegion mr;
+    unsigned index;
+    uint32_t regs[28];
+    unsigned conversions;
+} PlayK66ADC;
 
 typedef struct PlayK66Machine {
     MachineState parent;
@@ -29,10 +47,18 @@ typedef struct PlayK66Machine {
     MemoryRegion osc;
     MemoryRegion smc;
     MemoryRegion ftfe;
-    MemoryRegion i2c0;
-    uint8_t i2c_regs[12];
-    uint8_t i2c_status;
-    unsigned i2c_tx_count;
+    PlayK66I2CBus i2c[2];
+    PlayK66ADC adc[2];
+    MemoryRegion dma;
+    MemoryRegion dmamux;
+    MemoryRegion i2s0;
+    uint8_t dma_regs[0x1040];
+    uint8_t dmamux_regs[16];
+    uint32_t i2s_tcsr;
+    QEMUTimer *audio_timer;
+    qemu_irq dma1_irq;
+    bool audio_second_half;
+    unsigned audio_irqs;
     uint8_t mcg_regs[8];
     uint8_t osc_regs[4];
     uint8_t smc_regs[4];
@@ -223,33 +249,44 @@ static const MemoryRegionOps play_k66_ftfe_ops = {
 static uint64_t play_k66_i2c_read(void *opaque, hwaddr offset,
                                   unsigned size)
 {
-    PlayK66Machine *s = opaque;
+    PlayK66I2CBus *bus = opaque;
 
     if (offset == 3) { /* S: transfer complete and interrupt flag. */
-        return s->i2c_status;
+        if (bus->status_read_count++ < 8) {
+            qemu_log_mask(LOG_UNIMP,
+                          "play-k66.i2c%u: S -> 0x%02x (C1=0x%02x)\n",
+                          bus->index, bus->status, bus->regs[2]);
+        }
+        return bus->status;
     }
-    return s->i2c_regs[offset];
+    if (offset == 4 && !(bus->regs[2] & 0x10)) {
+        /* In receive mode, reading D clocks the following byte. */
+        bus->status |= 0x82;
+    }
+    return bus->regs[offset];
 }
 
 static void play_k66_i2c_write(void *opaque, hwaddr offset,
                                uint64_t value, unsigned size)
 {
-    PlayK66Machine *s = opaque;
+    PlayK66I2CBus *bus = opaque;
 
     if (offset == 3) { /* W1C IICIF and ARBL. */
-        s->i2c_status &= ~(value & 0x12);
+        bus->status &= ~(value & 0x12);
     } else {
-        s->i2c_regs[offset] = value;
+        bus->regs[offset] = value;
         if (offset == 2) {
-            s->i2c_status = (s->i2c_status & ~0x20) |
-                            ((value & 0x20) ? 0x20 : 0);
-            if (value & 0x80) {
-                qemu_log_mask(LOG_UNIMP, "play-k66.i2c0: enabled\n");
+            bus->status = (bus->status & ~0x20) |
+                          ((value & 0x20) ? 0x20 : 0);
+            if ((value & 0x80) && bus->enable_count++ < 4) {
+                qemu_log_mask(LOG_UNIMP, "play-k66.i2c%u: enabled\n",
+                              bus->index);
             }
         } else if (offset == 4) {
-            s->i2c_status |= 0x82; /* TCF, IICIF; slave ACK. */
-            if (s->i2c_tx_count++ < 32) {
-                qemu_log_mask(LOG_UNIMP, "play-k66.i2c0: D <- 0x%02x\n",
+            bus->status |= 0x82; /* TCF, IICIF; slave ACK. */
+            if (bus->tx_count++ < 32) {
+                qemu_log_mask(LOG_UNIMP, "play-k66.i2c%u: D <- 0x%02x\n",
+                              bus->index,
                               (unsigned)value & 0xff);
             }
         }
@@ -262,6 +299,174 @@ static const MemoryRegionOps play_k66_i2c_ops = {
     .endianness = DEVICE_NATIVE_ENDIAN,
     .valid.min_access_size = 1,
     .valid.max_access_size = 1,
+};
+
+static uint32_t play_k66_dma_reg(PlayK66Machine *s, unsigned offset,
+                                 unsigned size)
+{
+    uint32_t value = 0;
+    for (unsigned i = 0; i < size; i++) {
+        value |= (uint32_t)s->dma_regs[offset + i] << (i * 8);
+    }
+    return value;
+}
+
+static void play_k66_dma_set(PlayK66Machine *s, unsigned offset,
+                             uint32_t value, unsigned size)
+{
+    for (unsigned i = 0; i < size; i++) {
+        s->dma_regs[offset + i] = value >> (i * 8);
+    }
+}
+
+static void play_k66_audio_schedule(PlayK66Machine *s)
+{
+    if ((s->i2s_tcsr & 0x80000001) == 0x80000001 &&
+        (play_k66_dma_reg(s, 0xc, 4) & 2) &&
+        s->dmamux_regs[1] == 0x8d && !timer_pending(s->audio_timer)) {
+        /* 256 16-bit samples = 128 stereo frames per half at 44.1 kHz. */
+        timer_mod(s->audio_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 2902500);
+    }
+}
+
+static void play_k66_audio_tick(void *opaque)
+{
+    PlayK66Machine *s = opaque;
+    uint32_t src = play_k66_dma_reg(s, 0x1020, 4);
+    uint32_t dst = play_k66_dma_reg(s, 0x1030, 4);
+    uint32_t nbytes = play_k66_dma_reg(s, 0x1028, 4);
+
+    if (dst != 0x4002f022 || nbytes != 2) {
+        return;
+    }
+    src += 512;
+    if (s->audio_second_half) {
+        src += (int32_t)play_k66_dma_reg(s, 0x102c, 4);
+    }
+    play_k66_dma_set(s, 0x1020, src, 4);
+    play_k66_dma_set(s, 0x1036, s->audio_second_half ? 512 : 256, 2);
+    s->audio_second_half = !s->audio_second_half;
+    play_k66_dma_set(s, 0x24, play_k66_dma_reg(s, 0x24, 4) | 2, 4);
+    qemu_set_irq(s->dma1_irq, 1);
+    if (s->audio_irqs++ < 8) {
+        qemu_log_mask(LOG_UNIMP, "play-k66.audio: DMA1 half interrupt %u\n",
+                      s->audio_irqs);
+    }
+    play_k66_audio_schedule(s);
+}
+
+static uint64_t play_k66_dma_read(void *opaque, hwaddr offset, unsigned size)
+{
+    PlayK66Machine *s = opaque;
+    return play_k66_dma_reg(s, offset, size);
+}
+
+static void play_k66_dma_write(void *opaque, hwaddr offset,
+                               uint64_t value, unsigned size)
+{
+    PlayK66Machine *s = opaque;
+    if (offset == 0x1f) { /* CINT: acknowledge DMA channel interrupt. */
+        uint32_t mask = (value & 0x40) ? UINT32_MAX : (1u << (value & 31));
+        play_k66_dma_set(s, 0x24,
+                         play_k66_dma_reg(s, 0x24, 4) & ~mask, 4);
+        qemu_set_irq(s->dma1_irq, !!(play_k66_dma_reg(s, 0x24, 4) & 2));
+    } else if (offset == 0x1b) { /* SERQ */
+        play_k66_dma_set(s, 0xc,
+                         play_k66_dma_reg(s, 0xc, 4) | (1u << (value & 31)), 4);
+    } else if (offset == 0x1a) { /* CERQ */
+        play_k66_dma_set(s, 0xc,
+                         play_k66_dma_reg(s, 0xc, 4) & ~(1u << (value & 31)), 4);
+    } else {
+        play_k66_dma_set(s, offset, value, size);
+    }
+    play_k66_audio_schedule(s);
+}
+
+static const MemoryRegionOps play_k66_dma_ops = {
+    .read = play_k66_dma_read,
+    .write = play_k66_dma_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 8,
+};
+
+static uint64_t play_k66_dmamux_read(void *opaque, hwaddr offset, unsigned size)
+{
+    PlayK66Machine *s = opaque;
+    return s->dmamux_regs[offset];
+}
+
+static void play_k66_dmamux_write(void *opaque, hwaddr offset,
+                                  uint64_t value, unsigned size)
+{
+    PlayK66Machine *s = opaque;
+    s->dmamux_regs[offset] = value;
+    play_k66_audio_schedule(s);
+}
+
+static const MemoryRegionOps play_k66_dmamux_ops = {
+    .read = play_k66_dmamux_read,
+    .write = play_k66_dmamux_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 1,
+};
+
+static uint64_t play_k66_i2s_read(void *opaque, hwaddr offset, unsigned size)
+{
+    PlayK66Machine *s = opaque;
+    return offset == 0 ? s->i2s_tcsr : 0;
+}
+
+static void play_k66_i2s_write(void *opaque, hwaddr offset,
+                               uint64_t value, unsigned size)
+{
+    PlayK66Machine *s = opaque;
+    if (offset == 0) {
+        s->i2s_tcsr = value;
+        play_k66_audio_schedule(s);
+    }
+}
+
+static const MemoryRegionOps play_k66_i2s_ops = {
+    .read = play_k66_i2s_read,
+    .write = play_k66_i2s_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 2,
+    .valid.max_access_size = 4,
+};
+
+static uint64_t play_k66_adc_read(void *opaque, hwaddr offset, unsigned size)
+{
+    PlayK66ADC *adc = opaque;
+    return adc->regs[offset / 4];
+}
+
+static void play_k66_adc_write(void *opaque, hwaddr offset,
+                               uint64_t value, unsigned size)
+{
+    PlayK66ADC *adc = opaque;
+    if (offset == 0 || offset == 4) {
+        adc->regs[offset / 4] = value | 0x80; /* SC1.COCO: result ready. */
+        if (adc->conversions++ < 4) {
+            qemu_log_mask(LOG_UNIMP,
+                          "play-k66.adc%u: conversion complete channel %u\n",
+                          adc->index, (unsigned)value & 31);
+        }
+    } else if (offset == 0x24) {
+        adc->regs[offset / 4] = value & ~0x80; /* SC3.CAL completes. */
+    } else {
+        adc->regs[offset / 4] = value;
+    }
+}
+
+static const MemoryRegionOps play_k66_adc_ops = {
+    .read = play_k66_adc_read,
+    .write = play_k66_adc_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 4,
+    .valid.max_access_size = 4,
 };
 
 static void play_k66_init(MachineState *machine)
@@ -290,7 +495,23 @@ static void play_k66_init(MachineState *machine)
                              OBJECT(get_system_memory()), &error_abort);
     sysbus_realize(SYS_BUS_DEVICE(core), &error_fatal);
 
+    s->dma1_irq = qdev_get_gpio_in(core, 1);
+    s->audio_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                  play_k66_audio_tick, s);
+
     create_unimplemented_device("play-k66.peripherals", 0x40000000, 0x01000000);
+    memory_region_init_io(&s->dma, OBJECT(machine), &play_k66_dma_ops,
+                          s, "play-k66.dma", sizeof(s->dma_regs));
+    memory_region_add_subregion_overlap(get_system_memory(), 0x40008000,
+                                        &s->dma, 1);
+    memory_region_init_io(&s->dmamux, OBJECT(machine), &play_k66_dmamux_ops,
+                          s, "play-k66.dmamux", sizeof(s->dmamux_regs));
+    memory_region_add_subregion_overlap(get_system_memory(), 0x40021000,
+                                        &s->dmamux, 1);
+    memory_region_init_io(&s->i2s0, OBJECT(machine), &play_k66_i2s_ops,
+                          s, "play-k66.i2s0", 0x100);
+    memory_region_add_subregion_overlap(get_system_memory(), 0x4002f000,
+                                        &s->i2s0, 1);
     memory_region_init_io(&s->mcg, OBJECT(machine), &play_k66_mcg_ops,
                           s, "play-k66.mcg", 8);
     memory_region_add_subregion_overlap(get_system_memory(), 0x40064000,
@@ -307,10 +528,26 @@ static void play_k66_init(MachineState *machine)
                           s, "play-k66.ftfe", 1);
     memory_region_add_subregion_overlap(get_system_memory(), 0x40020000,
                                         &s->ftfe, 1);
-    memory_region_init_io(&s->i2c0, OBJECT(machine), &play_k66_i2c_ops,
-                          s, "play-k66.i2c0", 12);
-    memory_region_add_subregion_overlap(get_system_memory(), 0x40066000,
-                                        &s->i2c0, 1);
+    for (unsigned i = 0; i < 2; i++) {
+        PlayK66I2CBus *bus = &s->i2c[i];
+        bus->index = i ? 2 : 0;
+        bus->status = 0x80; /* S.TCF resets with no transfer in progress. */
+        memory_region_init_io(&bus->mr, OBJECT(machine), &play_k66_i2c_ops,
+                              bus, i ? "play-k66.i2c2" : "play-k66.i2c0", 12);
+        memory_region_add_subregion_overlap(get_system_memory(),
+                                            i ? 0x400e6000 : 0x40066000,
+                                            &bus->mr, 1);
+    }
+    for (unsigned i = 0; i < 2; i++) {
+        PlayK66ADC *adc = &s->adc[i];
+        adc->index = i;
+        memory_region_init_io(&adc->mr, OBJECT(machine), &play_k66_adc_ops,
+                              adc, i ? "play-k66.adc1" : "play-k66.adc0",
+                              sizeof(adc->regs));
+        memory_region_add_subregion_overlap(get_system_memory(),
+                                            i ? 0x400bb000 : 0x4003b000,
+                                            &adc->mr, 1);
+    }
     armv7m_load_kernel(s->armv7m.cpu, machine->kernel_filename, 0, 2 * MiB);
 }
 

@@ -145,8 +145,8 @@ atomically published EVE RAM_G/RAM_DL snapshot on each swap and uses the same
 headless renderer as the screenshot checks. The measured 1536×1128 faceplate
 places the 320×240 screen at native 1:1 pixels, with pad and control locations
 derived from the supplied 2304×1692 line image and colors from the supplied
-photo. Its display is still partial; knob rotation and LEDs remain visual
-placeholders, although wheel input over each knob now reaches the ADC model.
+photo. Its display is still partial; wheel input over each knob reaches the ADC
+model, and pad colors now come from stock LED DMA frames.
 
 K66 stock also polls the 12-way function-button mux through GPIOA. Moth's
 tested select table maps five screen keys, six right buttons, and encoder push
@@ -198,6 +198,19 @@ RT stock also polls GPIO3 pin 2 for active-low SD card detect, as recorded by
 FreePlay's virtual device. The QEMU GPIO3 model now reports the pin low when
 a card is attached and high otherwise. This keeps Play+ input tracing from
 flooding its log with repeated unimplemented GPIO3 reads.
+
+All three stock images expand 322 WS2812 LEDs into a 7,728-byte SPI frame.
+K66 uses eDMA channel 0 with SPI0 at `0x4002c034`; RT Play and Play+ use
+eDMA transmit channel 5 and receive channel 4 with LPSPI4 at `0x403a0064`.
+The emulator captures the transmit buffer, decodes the green-blue-red wire
+order into RGB, advances the DMA descriptors, and raises the stock completion
+interrupt (IRQ0 on K66, IRQ4 on RT). The faceplate tints each pad using its
+two physical LEDs. `make -C emulator led-smoke` checks that all three images
+produce the same frame with 64/322 physical LEDs lit after mounting FAT32;
+its RGB SHA-256 is
+`3273c2a8bf8cf264dcb100c00669c365345e95b60df6b23d0fabec9fe960463f`.
+This verifies the initial LED state and DMA callback. Later sequencer colors,
+LED timing, and audio/MIDI transport still need validation.
 
 ## FreePlay reference
 

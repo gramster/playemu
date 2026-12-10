@@ -33,10 +33,28 @@ def base_pixels() -> bytes:
     return pixels
 
 
-def compose(screen: bytes, pressed_pad: int | None = None) -> bytes:
+def compose(screen: bytes, pressed_pad: int | None = None,
+            leds: bytes | None = None) -> bytes:
     if len(screen) != WIDTH * HEIGHT * 3:
         raise ValueError("expected a 320x240 RGB screen")
     pixels = bytearray(base_pixels())
+    if leds is not None:
+        if len(leds) != 322 * 3:
+            raise ValueError("expected 322 RGB LED colors")
+        for pad in range(160):
+            a, b = leds[pad * 6:pad * 6 + 3], leds[pad * 6 + 3:pad * 6 + 6]
+            color = tuple((a[i] + b[i]) // 2 for i in range(3))
+            if not any(color):
+                continue
+            row, col = divmod(pad, 20)
+            x, y = scaled(PAD_X[col]), scaled(PAD_Y[row])
+            w, h = scaled(PAD_W), scaled(PAD_H)
+            for py in range(y + 4, y + h - 4):
+                for px in range(x + 4, x + w - 4):
+                    dst = (py * PANEL_W + px) * 3
+                    for channel in range(3):
+                        pixels[dst + channel] = min(255,
+                            (pixels[dst + channel] * 3 + color[channel] * 5) // 8)
     for y in range(HEIGHT):
         dst = ((SCREEN_Y + y) * PANEL_W + SCREEN_X) * 3
         src = y * WIDTH * 3
@@ -67,11 +85,15 @@ class Panel:
         self.prefix = args.out_dir / args.machine
         self.snapshot = Path(f"{self.prefix}.latest.peve")
         self.snapshot.unlink(missing_ok=True)
+        self.led_snapshot = Path(f"{self.prefix}.latest.pled")
+        self.led_snapshot.unlink(missing_ok=True)
         self.ppm = args.out_dir / f"{args.machine}.panel.ppm"
         self.screen = bytes(WIDTH * HEIGHT * 3)
+        self.leds = None
         self.pressed_pad = None
         self.held_keys: set[str] = set()
         self.frame_mtime = 0
+        self.led_mtime = 0
         self.qmp_errors: list[str] = []
         self.closed = False
         self.root = tk.Tk()
@@ -188,7 +210,7 @@ class Panel:
             "key": {"type": "qcode", "data": key}, "down": False}}])
 
     def redraw(self) -> None:
-        write_ppm(self.ppm, compose(self.screen, self.pressed_pad))
+        write_ppm(self.ppm, compose(self.screen, self.pressed_pad, self.leds))
         full_image = self.tk.PhotoImage(file=str(self.ppm))
         self.image = (full_image if self.view_divisor == 1 else
                       full_image.subsample(self.view_divisor))
@@ -198,15 +220,28 @@ class Panel:
         if self.proc.poll() is not None:
             self.root.title(f"Play emulator exited ({self.proc.returncode})")
             return
+        redraw = False
         try:
             mtime = self.snapshot.stat().st_mtime_ns
             if mtime != self.frame_mtime:
                 ram_g, dl = load_snapshot(self.snapshot)
                 self.screen = render(ram_g, dl)
                 self.frame_mtime = mtime
-                self.redraw()
+                redraw = True
         except FileNotFoundError:
             pass
+        try:
+            mtime = self.led_snapshot.stat().st_mtime_ns
+            if mtime != self.led_mtime:
+                data = self.led_snapshot.read_bytes()
+                if data[:8] == b"PLED0001" and len(data) == 8 + 322 * 3:
+                    self.leds = data[8:]
+                    self.led_mtime = mtime
+                    redraw = True
+        except FileNotFoundError:
+            pass
+        if redraw:
+            self.redraw()
         if self.qmp_errors:
             self.root.title(f"Play input error: {self.qmp_errors[-1]}")
         self.root.after(100, self.poll)

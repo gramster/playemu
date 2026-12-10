@@ -252,6 +252,9 @@ typedef struct PlayK66Machine {
     uint32_t i2s_tcsr;
     QEMUTimer *audio_timer;
     qemu_irq dma1_irq;
+    QEMUTimer *led_dma_timer;
+    qemu_irq dma0_irq;
+    unsigned led_frames;
     bool audio_second_half;
     unsigned audio_irqs;
     uint8_t mcg_regs[8];
@@ -342,6 +345,11 @@ typedef struct PlayRTMachine {
     uint32_t enc1_snapshot;
     unsigned enc1_sample_logs;
     PlayRTLPSPI lpspi3;
+    MemoryRegion dma;
+    uint8_t dma_regs[0x1400];
+    QEMUTimer *led_dma_timer;
+    qemu_irq led_dma_irq;
+    unsigned led_frames;
     MemoryRegion gpio1;
     uint32_t gpio1_regs[36];
     MemoryRegion gpio2;
@@ -457,6 +465,49 @@ static void play_eve_snapshot(const uint8_t *mem, uint16_t dl_bytes,
         if (rename(temporary, path) != 0) {
             qemu_log_mask(LOG_UNIMP, "play.eve: cannot publish %s\n", path);
         }
+    }
+}
+
+/* The stock firmware expands 322 WS2812 RGB pixels into 24 SPI bytes each.
+ * Keep the decoded physical LED colors separate from EVE display snapshots. */
+static void play_led_snapshot(hwaddr source)
+{
+    const char *prefix = getenv("PLAY_EVE_SNAPSHOT");
+    uint8_t wire[322 * 24];
+    uint8_t rgb[322 * 3];
+    g_autofree char *path = NULL;
+    g_autofree char *temporary = NULL;
+    FILE *file;
+
+    if (!prefix || !*prefix) {
+        return;
+    }
+    cpu_physical_memory_read(source, wire, sizeof(wire));
+    for (unsigned led = 0; led < 322; led++) {
+        uint8_t gbr[3] = {0};
+        for (unsigned byte = 0; byte < 3; byte++) {
+            for (unsigned bit = 0; bit < 8; bit++) {
+                gbr[byte] = (gbr[byte] << 1) |
+                    (wire[led * 24 + byte * 8 + bit] == 0x07);
+            }
+        }
+        rgb[led * 3] = gbr[2];
+        rgb[led * 3 + 1] = gbr[0];
+        rgb[led * 3 + 2] = gbr[1];
+    }
+    path = g_strdup_printf("%s.latest.pled", prefix);
+    temporary = g_strdup_printf("%s.tmp", path);
+    file = fopen(temporary, "wb");
+    if (!file) {
+        return;
+    }
+    if (fwrite("PLED0001", 1, 8, file) == 8 &&
+        fwrite(rgb, 1, sizeof(rgb), file) == sizeof(rgb)) {
+        fclose(file);
+        rename(temporary, path);
+    } else {
+        fclose(file);
+        unlink(temporary);
     }
 }
 
@@ -866,6 +917,29 @@ static void play_k66_audio_schedule(PlayK66Machine *s)
     }
 }
 
+static void play_k66_led_dma_complete(void *opaque)
+{
+    PlayK66Machine *s = opaque;
+    uint32_t source = play_k66_dma_reg(s, 0x1000, 4);
+    uint32_t dest = play_k66_dma_reg(s, 0x1010, 4);
+    uint16_t count = play_k66_dma_reg(s, 0x101e, 2);
+
+    if (dest != 0x4002c034 || count != 322 * 24) {
+        return;
+    }
+    play_led_snapshot(source);
+    play_k66_dma_set(s, 0x1000, source + count, 4);
+    play_k66_dma_set(s, 0x1016, 0, 2);
+    play_k66_dma_set(s, 0x101c,
+                     play_k66_dma_reg(s, 0x101c, 2) | 0x80, 2);
+    play_k66_dma_set(s, 0x24, play_k66_dma_reg(s, 0x24, 4) | 1, 4);
+    qemu_set_irq(s->dma0_irq, 1);
+    if (s->led_frames++ < 4) {
+        qemu_log_mask(LOG_UNIMP, "play-k66.led: DMA0 frame %u from 0x%08x\n",
+                      s->led_frames, source);
+    }
+}
+
 static void play_k66_audio_tick(void *opaque)
 {
     PlayK66Machine *s = opaque;
@@ -906,10 +980,15 @@ static void play_k66_dma_write(void *opaque, hwaddr offset,
         uint32_t mask = (value & 0x40) ? UINT32_MAX : (1u << (value & 31));
         play_k66_dma_set(s, 0x24,
                          play_k66_dma_reg(s, 0x24, 4) & ~mask, 4);
+        qemu_set_irq(s->dma0_irq, !!(play_k66_dma_reg(s, 0x24, 4) & 1));
         qemu_set_irq(s->dma1_irq, !!(play_k66_dma_reg(s, 0x24, 4) & 2));
     } else if (offset == 0x1b) { /* SERQ */
         play_k66_dma_set(s, 0xc,
                          play_k66_dma_reg(s, 0xc, 4) | (1u << (value & 31)), 4);
+        if ((value & 31) == 0 && !timer_pending(s->led_dma_timer)) {
+            timer_mod(s->led_dma_timer,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1000000);
+        }
     } else if (offset == 0x1a) { /* CERQ */
         play_k66_dma_set(s, 0xc,
                          play_k66_dma_reg(s, 0xc, 4) & ~(1u << (value & 31)), 4);
@@ -1690,7 +1769,10 @@ static void play_k66_init(MachineState *machine)
                              OBJECT(get_system_memory()), &error_abort);
     sysbus_realize(SYS_BUS_DEVICE(core), &error_fatal);
 
+    s->dma0_irq = qdev_get_gpio_in(core, 0);
     s->dma1_irq = qdev_get_gpio_in(core, 1);
+    s->led_dma_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                     play_k66_led_dma_complete, s);
     s->audio_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
                                   play_k66_audio_tick, s);
     s->encoder_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL,
@@ -2316,6 +2398,101 @@ static const MemoryRegionOps play_rt_lpspi_ops = {
     .valid.max_access_size = 4,
 };
 
+static uint32_t play_rt_dma_reg(PlayRTMachine *s, unsigned offset,
+                                unsigned size)
+{
+    uint32_t value = 0;
+    for (unsigned i = 0; i < size; i++) {
+        value |= (uint32_t)s->dma_regs[offset + i] << (i * 8);
+    }
+    return value;
+}
+
+static void play_rt_dma_set(PlayRTMachine *s, unsigned offset,
+                            uint32_t value, unsigned size)
+{
+    for (unsigned i = 0; i < size; i++) {
+        s->dma_regs[offset + i] = value >> (i * 8);
+    }
+}
+
+static void play_rt_led_dma_complete(void *opaque)
+{
+    PlayRTMachine *s = opaque;
+    const unsigned tcd = 0x1000 + 5 * 0x20;
+    uint32_t source = play_rt_dma_reg(s, tcd, 4);
+    uint32_t dest = play_rt_dma_reg(s, tcd + 0x10, 4);
+    uint16_t count = play_rt_dma_reg(s, tcd + 0x1e, 2);
+
+    if (dest != 0x403a0064 || count != 322 * 24) {
+        qemu_log_mask(LOG_UNIMP,
+                      "play-rt.led: DMA5 skipped src=0x%08x dst=0x%08x count=%u\n",
+                      source, dest, count);
+        return;
+    }
+    play_led_snapshot(source);
+    play_rt_dma_set(s, tcd + 0x16, 0, 2); /* TX CITER exhausted. */
+    play_rt_dma_set(s, tcd, source + count, 4);
+    play_rt_dma_set(s, tcd + 0x1c,
+                    play_rt_dma_reg(s, tcd + 0x1c, 2) | 0x80, 2);
+    play_rt_dma_set(s, 0x1090,
+                    play_rt_dma_reg(s, 0x1090, 4) + count, 4);
+    play_rt_dma_set(s, 0x1096, 0, 2); /* RX channel 4 signals completion. */
+    play_rt_dma_set(s, 0x109c,
+                    play_rt_dma_reg(s, 0x109c, 2) | 0x80, 2);
+    play_rt_dma_set(s, 0x24, play_rt_dma_reg(s, 0x24, 4) | (1u << 4), 4);
+    qemu_set_irq(s->led_dma_irq, 1);
+    if (s->led_frames++ < 4) {
+        qemu_log_mask(LOG_UNIMP, "play-rt.led: DMA5 frame %u from 0x%08x\n",
+                      s->led_frames, source);
+    }
+}
+
+static uint64_t play_rt_dma_read(void *opaque, hwaddr offset, unsigned size)
+{
+    PlayRTMachine *s = opaque;
+    return play_rt_dma_reg(s, offset, size);
+}
+
+static void play_rt_dma_write(void *opaque, hwaddr offset,
+                              uint64_t value, unsigned size)
+{
+    PlayRTMachine *s = opaque;
+
+    if (offset == 0x24 || offset == 0x2c) { /* INT/ERR are write-one-clear. */
+        play_rt_dma_set(s, offset,
+                        play_rt_dma_reg(s, offset, 4) & ~(uint32_t)value, 4);
+    } else if (offset == 0x1f) { /* CINT */
+        unsigned channel = value & 31;
+        uint32_t mask = (value & 0x40) ? UINT32_MAX : (1u << channel);
+        play_rt_dma_set(s, 0x24, play_rt_dma_reg(s, 0x24, 4) & ~mask, 4);
+        qemu_set_irq(s->led_dma_irq,
+                     !!(play_rt_dma_reg(s, 0x24, 4) & (1u << 4)));
+    } else if (offset == 0x1b) { /* SERQ: enable peripheral DMA request. */
+        unsigned channel = value & 31;
+        play_rt_dma_set(s, 0xc,
+                        play_rt_dma_reg(s, 0xc, 4) | (1u << channel), 4);
+        if (channel == 5 && !timer_pending(s->led_dma_timer)) {
+            timer_mod(s->led_dma_timer,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1000000);
+        }
+    } else if (offset == 0x1a) { /* CERQ */
+        unsigned channel = value & 31;
+        play_rt_dma_set(s, 0xc,
+                        play_rt_dma_reg(s, 0xc, 4) & ~(1u << channel), 4);
+    } else {
+        play_rt_dma_set(s, offset, value, size);
+    }
+}
+
+static const MemoryRegionOps play_rt_dma_ops = {
+    .read = play_rt_dma_read,
+    .write = play_rt_dma_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+};
+
 static uint64_t play_rt_gpio1_read(void *opaque, hwaddr offset, unsigned size)
 {
     PlayRTMachine *s = opaque;
@@ -2581,6 +2758,13 @@ static void play_rt_common_init(MachineState *machine, hwaddr image_base)
     sysbus_realize(SYS_BUS_DEVICE(core), &error_fatal);
 
     create_unimplemented_device("play-rt.peripherals", 0x40000000, 0x04000000);
+    s->led_dma_irq = qdev_get_gpio_in(core, 4); /* RX DMA4/DMA20 IRQ. */
+    s->led_dma_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                     play_rt_led_dma_complete, s);
+    memory_region_init_io(&s->dma, OBJECT(machine), &play_rt_dma_ops,
+                          s, "play-rt.dma", sizeof(s->dma_regs));
+    memory_region_add_subregion_overlap(get_system_memory(), 0x400e8000,
+                                        &s->dma, 1);
     memory_region_init_io(&s->osc, OBJECT(machine), &play_rt_osc_ops,
                           s, "play-rt.xtalosc24m", 4);
     memory_region_add_subregion_overlap(get_system_memory(), 0x400d8270,

@@ -63,15 +63,17 @@ display initialization and frame submission in headless QEMU, not correct
 screen pixels, input behavior, SD contents, audio, or device timing.
 
 Pinned QEMU also provides `fsl-esdhc-le` and `imx-usdhc` controllers with an
-SD-card bus. A direct substitution was tested against the three stock images
-and reverted: the K66 driver writes `SYSCTL=0x000e10e0`, after which QEMU's
-eSDHC model reports `PRSSTAT=0x01fa0000` without the clock-stable bit and the
-firmware polls indefinitely. An adapter that supplied that bit let K66 reach
-its later SD setup, but a blank 64 MiB attached card still stalled before a
-command was issued. The direct USDHC model stopped RT Play and Play+ before
-their first display swaps, even with no card. Reuse of QEMU's SD engine needs
-board-specific clock, register, and interrupt validation before it replaces
-the current no-card placeholder.
+SD-card bus. A direct substitution failed because the stock NXP `SYSCTL`
+clock bits do not match QEMU's standard SDHCI clock bits. The machine now
+retains its verified no-card register path and selects QEMU's card-backed
+controller when `-drive if=sd` is supplied. Its adapter supplies the NXP
+clock-stable status, maps the clock enable, and connects K66 IRQ81 or RT
+USDHC1 IRQ110. `make -C emulator card-smoke` gives each board a blank 64 MiB
+card: K66 sends CMD0, CMD8, CMD55/ACMD41, CMD2, CMD3, CMD9, CMD7, then
+CMD55/ACMD51; RT Play and Play+ send CMD0 and CMD7. K66 then waits for
+ACMD51's data phase and retries initialization. These are command checkpoints,
+not a mounted card. The QEMU controller still needs Play-specific data and
+interrupt sequencing before stock storage can complete.
 
 ## Next checkpoints
 

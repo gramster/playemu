@@ -3,7 +3,7 @@ QEMU := .qemu-src
 QEMU_BINARY := $(QEMU)/build/qemu-system-arm
 FIRMWARE := .build/firmware
 
-.PHONY: setup build fixtures smoke frames
+.PHONY: setup build fixtures smoke frames card-smoke
 
 setup:
 	./setup-qemu.sh
@@ -26,3 +26,7 @@ smoke: fixtures
 frames: fixtures
 	@test -x $(QEMU_BINARY) || { echo 'Build QEMU first: make -C emulator build' >&2; exit 1; }
 	@$(PYTHON) frame_smoke.py --qemu $(QEMU_BINARY) --firmware-dir $(FIRMWARE) --out-dir .build/frames
+
+card-smoke: fixtures
+	@test -x $(QEMU_BINARY) || { echo 'Build QEMU first: make -C emulator build' >&2; exit 1; }
+	@$(PYTHON) card_smoke.py --qemu $(QEMU_BINARY) --firmware-dir $(FIRMWARE) --out-dir .build/card

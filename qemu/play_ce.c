@@ -14,10 +14,14 @@
 #include "hw/misc/unimp.h"
 #include "hw/core/sysbus.h"
 #include "hw/core/irq.h"
+#include "hw/sd/sd.h"
+#include "hw/sd/sdhci.h"
 #include "qemu/units.h"
 #include "qemu/timer.h"
 #include "qemu/log.h"
 #include "system/address-spaces.h"
+#include "system/block-backend.h"
+#include "system/blockdev.h"
 
 typedef struct PlayK66I2CBus {
     MemoryRegion mr;
@@ -36,6 +40,16 @@ typedef struct PlayK66ADC {
     unsigned conversions;
 } PlayK66ADC;
 
+typedef struct PlaySDController {
+    MemoryRegion mr;
+    DeviceState *device;
+    uint32_t no_card_regs[64];
+    unsigned no_card_commands;
+    uint32_t guest_sysctl;
+    bool is_k66;
+    bool clock_logged;
+} PlaySDController;
+
 typedef struct PlayK66Machine {
     MachineState parent;
     ARMv7MState armv7m;
@@ -51,7 +65,7 @@ typedef struct PlayK66Machine {
     PlayK66ADC adc[2];
     MemoryRegion spi2;
     MemoryRegion gpio_d;
-    MemoryRegion sdhc;
+    PlaySDController sdhc;
     uint32_t spi2_regs[32];
     uint32_t spi2_rx;
     bool spi2_rx_valid;
@@ -68,9 +82,6 @@ typedef struct PlayK66Machine {
     unsigned eve_cmd_updates;
     uint16_t eve_cmd_read;
     uint16_t eve_dl_offset;
-    uint32_t sdhc_regs[64];
-    unsigned sdhc_commands;
-    bool sdhc_clock_logged;
     MemoryRegion dma;
     MemoryRegion dmamux;
     MemoryRegion i2s0;
@@ -149,8 +160,7 @@ typedef struct PlayRTMachine {
     bool semc_ip_done;
     MemoryRegion dcdc;
     uint32_t dcdc_regs[4];
-    MemoryRegion usdhc1;
-    uint32_t usdhc_regs[64];
+    PlaySDController usdhc1;
     MemoryRegion dwt;
     uint32_t dwt_ctrl;
     PlayRTI2CBus i2c[2];
@@ -799,48 +809,117 @@ static const MemoryRegionOps play_k66_gpio_d_ops = {
     .valid.max_access_size = 4,
 };
 
-static uint64_t play_k66_sdhc_read(void *opaque, hwaddr offset,
-                                   unsigned size)
+static uint64_t play_sd_read(void *opaque, hwaddr offset, unsigned size)
 {
-    PlayK66Machine *s = opaque;
-    if (offset == 0x24) { /* PRSSTAT: SD clock stable, no card inserted. */
-        if (!s->sdhc_clock_logged) {
-            s->sdhc_clock_logged = true;
-            qemu_log_mask(LOG_UNIMP, "play-k66.sdhc: clock stable, no card\n");
+    PlaySDController *sd = opaque;
+    MemoryRegion *mr;
+    uint64_t value = 0;
+
+    if (!sd->device) {
+        if (offset == 0x24) {
+            if (!sd->clock_logged && sd->is_k66) {
+                sd->clock_logged = true;
+                qemu_log_mask(LOG_UNIMP,
+                              "play-k66.sdhc: clock stable, no card\n");
+            }
+            return 0x8;
         }
-        return 0x8;
+        return sd->no_card_regs[offset >> 2];
     }
-    return s->sdhc_regs[offset / 4];
+    mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(sd->device), 0);
+    memory_region_dispatch_read(mr, offset, &value,
+                                size_memop(size) | MO_LE,
+                                MEMTXATTRS_UNSPECIFIED);
+    if (offset == 0x24) {
+        value |= 0x8; /* SDCLK stable after Play's divider setup. */
+        if (!sd->clock_logged) {
+            sd->clock_logged = true;
+            qemu_log_mask(LOG_UNIMP, "play.sd: clock stable\n");
+        }
+    } else if (offset == 0x2c) {
+        value = sd->guest_sysctl;
+    }
+    return value;
 }
 
-static void play_k66_sdhc_write(void *opaque, hwaddr offset,
-                                uint64_t value, unsigned size)
+static void play_sd_write(void *opaque, hwaddr offset,
+                          uint64_t value, unsigned size)
 {
-    PlayK66Machine *s = opaque;
-    if (offset == 0x2c) { /* SYSCTL resets self-clear. */
-        s->sdhc_regs[offset / 4] = value & ~0x07000000u;
-    } else if (offset == 0x30) { /* IRQSTAT is write-one-to-clear. */
-        s->sdhc_regs[offset / 4] &= ~value;
-    } else {
-        s->sdhc_regs[offset / 4] = value;
-        if (offset == 0xc) { /* XFERTYP: no card, command times out. */
-            unsigned cmd = (value >> 24) & 0x3f;
-            s->sdhc_regs[0x30 / 4] |= 0x10000;
-            if (s->sdhc_commands++ < 24) {
-                qemu_log_mask(LOG_UNIMP,
-                              "play-k66.sdhc: CMD%u no card\n", cmd);
+    PlaySDController *sd = opaque;
+    MemoryRegion *mr;
+    uint32_t translated = value;
+
+    if (!sd->device) {
+        if (sd->is_k66 && offset == 0x2c) {
+            sd->no_card_regs[offset >> 2] = value & ~0x07000000u;
+        } else if (sd->is_k66 && offset == 0x30) {
+            sd->no_card_regs[offset >> 2] &= ~value;
+        } else {
+            sd->no_card_regs[offset >> 2] = value;
+            if (sd->is_k66 && offset == 0xc) {
+                unsigned cmd = (value >> 24) & 0x3f;
+                sd->no_card_regs[0x30 >> 2] |= 0x10000;
+                if (sd->no_card_commands++ < 24) {
+                    qemu_log_mask(LOG_UNIMP,
+                                  "play-k66.sdhc: CMD%u no card\n", cmd);
+                }
             }
         }
+        return;
     }
+    mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(sd->device), 0);
+    if (offset == 0x2c) {
+        /* NXP IPGEN/HCKEN/PEREN/SDCLKEN differ from SDHCI INT_EN/SDCLK_EN. */
+        sd->guest_sysctl = value & ~0x0f000000u;
+        translated &= ~0xffu;
+        if (!(value & 0x07000000u)) {
+            translated |= 0x5; /* QEMU needs its internal/output clock bits. */
+        }
+    }
+    memory_region_dispatch_write(mr, offset, translated,
+                                 size_memop(size) | MO_LE,
+                                 MEMTXATTRS_UNSPECIFIED);
 }
 
-static const MemoryRegionOps play_k66_sdhc_ops = {
-    .read = play_k66_sdhc_read,
-    .write = play_k66_sdhc_write,
+static const MemoryRegionOps play_sd_ops = {
+    .read = play_sd_read,
+    .write = play_sd_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid.min_access_size = 4,
     .valid.max_access_size = 4,
 };
+
+static void play_sd_controller_init(MachineState *machine,
+                                    PlaySDController *sd,
+                                    const char *type, hwaddr base,
+                                    qemu_irq irq, bool is_k66)
+{
+    DriveInfo *drive = drive_get(IF_SD, 0, 0);
+    DeviceState *controller;
+    DeviceState *card;
+    SysBusDevice *sysbus;
+
+    sd->is_k66 = is_k66;
+    memory_region_init_io(&sd->mr, OBJECT(machine), &play_sd_ops,
+                          sd, "play.sd", 0x100);
+    memory_region_add_subregion_overlap(get_system_memory(), base,
+                                        &sd->mr, 1);
+    if (!drive) {
+        return;
+    }
+    controller = qdev_new(type);
+    sysbus = SYS_BUS_DEVICE(controller);
+    object_property_add_child(OBJECT(machine), "sd-controller",
+                              OBJECT(controller));
+    sysbus_realize(sysbus, &error_fatal);
+    sd->device = controller;
+    sysbus_connect_irq(sysbus, 0, irq);
+    card = qdev_new(TYPE_SD_CARD);
+    qdev_prop_set_drive_err(card, "drive", blk_by_legacy_dinfo(drive),
+                            &error_fatal);
+    qdev_realize_and_unref(card, qdev_get_child_bus(controller, "sd-bus"),
+                           &error_fatal);
+}
 
 static void play_k66_init(MachineState *machine)
 {
@@ -896,10 +975,8 @@ static void play_k66_init(MachineState *machine)
                           s, "play-k66.gpio-d", 0x18);
     memory_region_add_subregion_overlap(get_system_memory(), 0x400ff0c0,
                                         &s->gpio_d, 1);
-    memory_region_init_io(&s->sdhc, OBJECT(machine), &play_k66_sdhc_ops,
-                          s, "play-k66.sdhc", sizeof(s->sdhc_regs));
-    memory_region_add_subregion_overlap(get_system_memory(), 0x400b1000,
-                                        &s->sdhc, 1);
+    play_sd_controller_init(machine, &s->sdhc, TYPE_FSL_ESDHC_LE,
+                            0x400b1000, qdev_get_gpio_in(core, 81), true);
     memory_region_init_io(&s->mcg, OBJECT(machine), &play_k66_mcg_ops,
                           s, "play-k66.mcg", 8);
     memory_region_add_subregion_overlap(get_system_memory(), 0x40064000,
@@ -1092,32 +1169,6 @@ static const MemoryRegionOps play_rt_dcdc_ops = {
     .valid.max_access_size = 4,
 };
 
-static uint64_t play_rt_usdhc_read(void *opaque, hwaddr offset,
-                                   unsigned size)
-{
-    PlayRTMachine *s = opaque;
-    uint32_t value = s->usdhc_regs[offset >> 2];
-
-    if (offset == 0x24) {
-        value |= 0x8; /* PRES_STATE.SDSTB: SD clock stable. */
-    }
-    return value;
-}
-
-static void play_rt_usdhc_write(void *opaque, hwaddr offset,
-                                uint64_t value, unsigned size)
-{
-    PlayRTMachine *s = opaque;
-    s->usdhc_regs[offset >> 2] = value;
-}
-
-static const MemoryRegionOps play_rt_usdhc_ops = {
-    .read = play_rt_usdhc_read,
-    .write = play_rt_usdhc_write,
-    .endianness = DEVICE_NATIVE_ENDIAN,
-    .valid.min_access_size = 4,
-    .valid.max_access_size = 4,
-};
 
 static uint64_t play_rt_dwt_read(void *opaque, hwaddr offset, unsigned size)
 {
@@ -1506,10 +1557,9 @@ static void play_rt_common_init(MachineState *machine, hwaddr image_base)
                           s, "play-rt.dcdc", 16);
     memory_region_add_subregion_overlap(get_system_memory(), 0x40080000,
                                         &s->dcdc, 1);
-    memory_region_init_io(&s->usdhc1, OBJECT(machine), &play_rt_usdhc_ops,
-                          s, "play-rt.usdhc1", 0x100);
-    memory_region_add_subregion_overlap(get_system_memory(), 0x402c0000,
-                                        &s->usdhc1, 1);
+    play_sd_controller_init(machine, &s->usdhc1, TYPE_IMX_USDHC,
+                            0x402c0000,
+                            qdev_get_gpio_in(DEVICE(&s->armv7m), 110), false);
     memory_region_init_io(&s->dwt, OBJECT(machine), &play_rt_dwt_ops,
                           s, "play-rt.dwt", 8);
     memory_region_add_subregion_overlap(&s->armv7m.container, 0xe0001000,

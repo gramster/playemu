@@ -22,6 +22,7 @@
 #include "system/address-spaces.h"
 #include "system/block-backend.h"
 #include "system/blockdev.h"
+#include "ui/input.h"
 
 typedef struct PlayK66I2CBus {
     MemoryRegion mr;
@@ -113,6 +114,9 @@ typedef struct PlayRTI2CBus {
     bool key_expect_register;
     uint8_t key_ptr;
     uint8_t key_regs[256];
+    uint8_t key_events[10];
+    unsigned key_head;
+    unsigned key_count;
     uint8_t codec_tx[4];
     unsigned codec_tx_len;
     uint16_t codec_ptr;
@@ -174,6 +178,7 @@ typedef struct PlayRTMachine {
     uint32_t gpio1_regs[36];
     MemoryRegion gpio2;
     uint32_t gpio2_regs[36];
+    QemuInputHandlerState *input_handler;
 } PlayRTMachine;
 
 #define TYPE_PLAY_K66_MACHINE MACHINE_TYPE_NAME("play-k66")
@@ -1342,7 +1347,18 @@ static uint64_t play_rt_lpi2c_read(void *opaque, hwaddr offset,
             uint8_t byte;
 
             if (s->key_selected && s->key_read) {
-                byte = s->key_ptr == 3 ? 0 : s->key_regs[s->key_ptr];
+                if (s->key_ptr == 3) { /* KEY_LCK_EC. */
+                    byte = (s->key_regs[3] & 0xf0) | s->key_count;
+                } else if (s->key_ptr == 4 && s->key_count) { /* FIFO. */
+                    byte = s->key_events[s->key_head];
+                    s->key_head = (s->key_head + 1) % 10;
+                    s->key_count--;
+                    qemu_log_mask(LOG_UNIMP,
+                                  "play-rt.lpi2c%u: keypad event %02x\n",
+                                  s->bus_index, byte);
+                } else {
+                    byte = s->key_regs[s->key_ptr];
+                }
             } else {
                 uint16_t reg = s->codec_regs[(s->codec_ptr >> 1) & 127];
                 byte = s->codec_rx_phase ? reg & 0xff : reg >> 8;
@@ -1642,6 +1658,7 @@ static void play_rt_gpio2_write(void *opaque, hwaddr offset,
 
     switch (offset) {
     case 0x00: s->gpio2_regs[0] = value; break;
+    case 0x18: s->gpio2_regs[6] &= ~value; break; /* ISR is W1C. */
     case 0x84: s->gpio2_regs[0] |= value; break;
     case 0x88: s->gpio2_regs[0] &= ~value; break;
     case 0x8c: s->gpio2_regs[0] ^= value; break;
@@ -1655,6 +1672,48 @@ static const MemoryRegionOps play_rt_gpio2_ops = {
     .endianness = DEVICE_NATIVE_ENDIAN,
     .valid.min_access_size = 4,
     .valid.max_access_size = 4,
+};
+
+static void play_rt_key_event(PlayRTMachine *s, unsigned bus_index,
+                              uint8_t event)
+{
+    PlayRTI2CBus *bus = &s->i2c[bus_index];
+
+    if (bus->key_count == 10) {
+        return;
+    }
+    bus->key_events[(bus->key_head + bus->key_count) % 10] = event;
+    bus->key_count++;
+    bus->key_regs[2] |= 1; /* INT_STAT: key event. */
+    s->gpio2_regs[6] |= 1u << (30 + bus_index);
+    qemu_irq_pulse(qdev_get_gpio_in(DEVICE(&s->armv7m), 83));
+}
+
+static void play_rt_input_event(DeviceState *dev, QemuConsole *src,
+                                InputEvent *event)
+{
+    PlayRTMachine *s = (PlayRTMachine *)OBJECT(dev)->parent;
+
+    if (event->type == INPUT_EVENT_KIND_KEY) {
+        InputKeyEvent *key = event->u.key.data;
+        int qcode = qemu_input_key_value_to_qcode(key->key);
+        unsigned code;
+
+        if (qcode >= Q_KEY_CODE_1 && qcode <= Q_KEY_CODE_9) {
+            code = qcode - Q_KEY_CODE_1 + 1;
+        } else if (qcode == Q_KEY_CODE_0) {
+            code = 10;
+        } else {
+            return;
+        }
+        play_rt_key_event(s, 0, code | (key->down ? 0x80 : 0));
+    }
+}
+
+static const QemuInputHandler play_rt_input_handler = {
+    .name = "Play RT keypad",
+    .mask = INPUT_EVENT_MASK_KEY,
+    .event = play_rt_input_event,
 };
 
 static uint64_t play_rt_usb1_cap_read(void *opaque, hwaddr offset,
@@ -1767,6 +1826,8 @@ static void play_rt_common_init(MachineState *machine, hwaddr image_base)
                                         &s->usb1_cap, 1);
     armv7m_load_kernel(s->armv7m.cpu, machine->kernel_filename,
                        image_base, 2 * MiB);
+    s->input_handler = qemu_input_handler_register(core, &play_rt_input_handler);
+    qemu_input_handler_activate(s->input_handler);
 }
 
 static void play_rt_init(MachineState *machine)

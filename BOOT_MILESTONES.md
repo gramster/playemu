@@ -129,3 +129,10 @@ ui-smoke` checks that all three fifth-swap lists include handles 8, 11, and
 
 These are observable emulator checkpoints, not evidence that the real devices
 behave identically. Hardware validation remains a separate step.
+
+The first live input path now exists on RT Play and Play+. Number keys in the
+QEMU input stream enqueue press and release scancodes in the left TCA8418
+model. GPIO2.30 raises IRQ83; the stock handler reads KEY_LCK_EC and drains
+KEY_EVENT_A over LPI2C1. `make -C emulator input-smoke` verifies the two
+events and a new EVE swap on both machines. This is an initial keyboard route,
+not yet the complete Play control map or K66 input path.

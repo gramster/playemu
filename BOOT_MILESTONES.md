@@ -171,4 +171,10 @@ the RT1062 ENC1 position counter at `0x403c8000`, matching Tracker CE's IMX
 encoder HAL. The emulator now exposes its 16-bit registers, snapshots the
 32-bit position on an UPOS read, and applies four counter pulses per graphic
 panel wheel step. `panel-input-smoke` observes both stock images reading
-positions `+4` and `-4` from ENC1. Visible UI effects remain to be checked.
+positions `+4` and `-4` from ENC1. The exact on-screen action remains to be
+identified.
+An exploratory before/after render with a populated card showed 53,370 RGB
+channel changes after one encoder step on each RT image. The same probe
+showed no frame change on K66, despite its GPIOA reads. The K66 stock path
+still needs tracing to determine whether it decodes PTA12/PTA13 directly or
+uses another peripheral.

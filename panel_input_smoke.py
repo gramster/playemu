@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""Exercise both stock TCA8418 buses through the graphic panel coordinates."""
+
+import argparse
+import json
+import os
+import subprocess
+import time
+from pathlib import Path
+
+from eve_frame import RAM_DL_BYTES, RAM_G_BYTES
+
+
+PANEL_W = 1250
+PANEL_H = 600
+SNAPSHOT_SIZE = 12 + RAM_G_BYTES + RAM_DL_BYTES
+
+
+def send(proc, payload):
+    proc.stdin.write(json.dumps(payload) + "\n")
+    proc.stdin.flush()
+    while True:
+        response = json.loads(proc.stdout.readline())
+        if "error" in response:
+            raise RuntimeError(str(response["error"]))
+        if "return" in response:
+            return
+
+
+def click(proc, trace, source, codes, x, y):
+    axes = [{"type": "abs", "data": {"axis": axis, "value":
+             round(value * 32767 / (extent - 1))}}
+            for axis, value, extent in (("x", x, PANEL_W), ("y", y, PANEL_H))]
+    for down in (True, False):
+        send(proc, {"execute": "input-send-event", "arguments": {"events":
+             axes + [{"type": "btn", "data": {"button": "left", "down": down}}]}})
+        expected = f"{source}: keypad event {codes[not down]}"
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and proc.poll() is None:
+            if expected in trace.read_text(errors="replace"):
+                break
+            time.sleep(0.1)
+        else:
+            raise RuntimeError(f"missing {expected}")
+
+
+def check(qemu, firmware, card, machine, out_dir):
+    prefix = out_dir / f"{machine}-panel"
+    fifth = Path(f"{prefix}.swap5.peve")
+    trace = out_dir / f"{machine}-panel.trace"
+    fifth.unlink(missing_ok=True)
+    trace.unlink(missing_ok=True)
+    env = os.environ.copy()
+    env["PLAY_EVE_SNAPSHOT"] = str(prefix)
+    env["PLAY_EVE_SNAPSHOT_MAX"] = "5"
+    cmd = [str(qemu), "-M", machine, "-nographic", "-qmp", "stdio",
+           "-serial", "none", "-kernel", str(firmware),
+           "-drive", f"if=sd,format=raw,file={card},snapshot=on",
+           "-d", "unimp", "-trace", f"enable=nvic_sysreg_write,file={trace}"]
+    with (out_dir / f"{machine}-panel.stderr").open("w") as err:
+        proc = subprocess.Popen(cmd, env=env, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=err, text=True)
+        try:
+            deadline = time.monotonic() + 50
+            while time.monotonic() < deadline and proc.poll() is None:
+                if fifth.exists() and fifth.stat().st_size == SNAPSHOT_SIZE:
+                    break
+                time.sleep(0.1)
+            else:
+                raise RuntimeError(f"{machine} did not reach the stock UI")
+            send(proc, {"execute": "qmp_capabilities"})
+            # Pad 0 is left TCA scancode 8; pad 159 is right scancode 19.
+            sources = (("play-k66.i2c0", "play-k66.i2c2") if machine == "play-k66"
+                       else ("play-rt.lpi2c1", "play-rt.lpi2c2"))
+            for x, y, source, codes in ((396, 36, sources[0], ("88", "08")),
+                                         (1042, 274, sources[1], ("93", "13"))):
+                click(proc, trace, source, codes, x, y)
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+            proc.wait(timeout=3)
+    print(f"Stock {machine} handled left and right pad press/release")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--qemu", type=Path, required=True)
+    parser.add_argument("--firmware-dir", type=Path, required=True)
+    parser.add_argument("--card-dir", type=Path, required=True)
+    parser.add_argument("--out-dir", type=Path, required=True)
+    args = parser.parse_args()
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    for machine in ("play-k66", "play-rt", "play-plus"):
+        check(args.qemu, args.firmware_dir / f"{machine}.bin",
+              args.card_dir / f"{machine}-stock-fat32.img", machine,
+              args.out_dir)
+
+
+if __name__ == "__main__":
+    main()

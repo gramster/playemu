@@ -24,6 +24,61 @@
 #include "system/blockdev.h"
 #include "ui/input.h"
 
+/* Moth's tested K66 pad map appears byte-for-byte in all three stock images.
+ * Source: moth-sdk/libplay/src/hal_keypad_map.c (MIT), keymap_left/right.
+ * Index is TCA8418 scancode - 1; value is row * 20 + panel column. */
+static const uint8_t play_pad_ids[2][80] = {
+    {
+        0x8c, 0x78, 0x64, 0x50, 0x3c, 0x28, 0x14, 0x00, 0x9c, 0x4c,
+        0x8d, 0x79, 0x65, 0x51, 0x3d, 0x29, 0x15, 0x01, 0x9d, 0x4d,
+        0x8e, 0x7a, 0x66, 0x52, 0x3e, 0x2a, 0x16, 0x02, 0x88, 0x38,
+        0x8f, 0x7b, 0x67, 0x53, 0x3f, 0x2b, 0x17, 0x03, 0x89, 0x39,
+        0x90, 0x7c, 0x68, 0x54, 0x40, 0x2c, 0x18, 0x04, 0x74, 0x24,
+        0x91, 0x7d, 0x69, 0x55, 0x41, 0x2d, 0x19, 0x05, 0x75, 0x25,
+        0x92, 0x7e, 0x6a, 0x56, 0x42, 0x2e, 0x1a, 0x06, 0x60, 0x10,
+        0x93, 0x7f, 0x6b, 0x57, 0x43, 0x2f, 0x1b, 0x07, 0x61, 0x11,
+    }, {
+        0x94, 0x80, 0x6c, 0x58, 0x44, 0x30, 0x1c, 0x08, 0x9e, 0x4e,
+        0x95, 0x81, 0x6d, 0x59, 0x45, 0x31, 0x1d, 0x09, 0x9f, 0x4f,
+        0x96, 0x82, 0x6e, 0x5a, 0x46, 0x32, 0x1e, 0x0a, 0x8a, 0x3a,
+        0x97, 0x83, 0x6f, 0x5b, 0x47, 0x33, 0x1f, 0x0b, 0x8b, 0x3b,
+        0x98, 0x84, 0x70, 0x5c, 0x48, 0x34, 0x20, 0x0c, 0x76, 0x26,
+        0x99, 0x85, 0x71, 0x5d, 0x49, 0x35, 0x21, 0x0d, 0x77, 0x27,
+        0x9a, 0x86, 0x72, 0x5e, 0x4a, 0x36, 0x22, 0x0e, 0x62, 0x12,
+        0x9b, 0x87, 0x73, 0x5f, 0x4b, 0x37, 0x23, 0x0f, 0x63, 0x13,
+    },
+};
+
+#define PLAY_PANEL_W 1250
+#define PLAY_PANEL_H 600
+#define PLAY_PAD_X 380
+#define PLAY_PAD_Y 20
+#define PLAY_PAD_PITCH 34
+#define PLAY_PAD_SIZE 32
+
+static bool play_panel_pad_at(int x, int y, unsigned *bus, uint8_t *code)
+{
+    int dx = x - PLAY_PAD_X;
+    int dy = y - PLAY_PAD_Y;
+
+    if (dx < 0 || dy < 0 || dx >= 20 * PLAY_PAD_PITCH ||
+        dy >= 8 * PLAY_PAD_PITCH || dx % PLAY_PAD_PITCH >= PLAY_PAD_SIZE ||
+        dy % PLAY_PAD_PITCH >= PLAY_PAD_SIZE) {
+        return false;
+    }
+    unsigned id = (dy / PLAY_PAD_PITCH) * 20 + dx / PLAY_PAD_PITCH;
+    for (unsigned side = 0; side < 2; side++) {
+        for (unsigned i = 0; i < 80; i++) {
+            if (play_pad_ids[side][i] == id) {
+                *bus = side;
+                *code = i + 1;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 typedef struct PlayK66I2CBus {
     MemoryRegion mr;
     struct PlayK66Machine *machine;
@@ -85,6 +140,10 @@ typedef struct PlayK66Machine {
     uint8_t port_e_regs[0x100];
     uint8_t gpio_e_regs[0x18];
     QemuInputHandlerState *input_handler;
+    int pointer_x;
+    int pointer_y;
+    uint8_t held_code;
+    unsigned held_bus;
     PlaySDController sdhc;
     uint32_t spi2_regs[32];
     uint32_t spi2_rx;
@@ -195,6 +254,10 @@ typedef struct PlayRTMachine {
     MemoryRegion gpio2;
     uint32_t gpio2_regs[36];
     QemuInputHandlerState *input_handler;
+    int pointer_x;
+    int pointer_y;
+    uint8_t held_code;
+    unsigned held_bus;
 } PlayRTMachine;
 
 #define TYPE_PLAY_K66_MACHINE MACHINE_TYPE_NAME("play-k66")
@@ -248,20 +311,12 @@ static void play_eve_emit_dl(uint8_t *mem, uint16_t *offset, uint32_t word)
     *offset += 4;
 }
 
-static void play_eve_snapshot(const uint8_t *mem, uint16_t dl_bytes,
-                              unsigned swap)
+static void play_eve_write_snapshot(const uint8_t *mem, uint16_t dl_bytes,
+                                    const char *path)
 {
-    const char *prefix = getenv("PLAY_EVE_SNAPSHOT");
-    const char *max_text = getenv("PLAY_EVE_SNAPSHOT_MAX");
-    unsigned max_swap = max_text ? MIN(strtoul(max_text, NULL, 10), 32ul) : 2;
-    g_autofree char *path = NULL;
     FILE *file;
     uint8_t size[4];
 
-    if (!prefix || !*prefix || swap < 2 || swap > max_swap) {
-        return;
-    }
-    path = g_strdup_printf("%s.swap%u.peve", prefix, swap);
     file = fopen(path, "wb");
     if (!file) {
         qemu_log_mask(LOG_UNIMP, "play.eve: cannot write snapshot %s\n", path);
@@ -277,6 +332,32 @@ static void play_eve_snapshot(const uint8_t *mem, uint16_t dl_bytes,
         qemu_log_mask(LOG_UNIMP, "play.eve: incomplete snapshot %s\n", path);
     }
     fclose(file);
+}
+
+static void play_eve_snapshot(const uint8_t *mem, uint16_t dl_bytes,
+                              unsigned swap)
+{
+    const char *prefix = getenv("PLAY_EVE_SNAPSHOT");
+    const char *max_text = getenv("PLAY_EVE_SNAPSHOT_MAX");
+    unsigned max_swap = max_text ? MIN(strtoul(max_text, NULL, 10), 32ul) : 2;
+
+    if (!prefix || !*prefix) {
+        return;
+    }
+    if (swap >= 2 && swap <= max_swap) {
+        g_autofree char *path = g_strdup_printf("%s.swap%u.peve", prefix,
+                                                swap);
+        play_eve_write_snapshot(mem, dl_bytes, path);
+    }
+    if (getenv("PLAY_EVE_SNAPSHOT_LATEST")) {
+        g_autofree char *path = g_strdup_printf("%s.latest.peve", prefix);
+        g_autofree char *temporary = g_strdup_printf("%s.tmp", path);
+
+        play_eve_write_snapshot(mem, dl_bytes, temporary);
+        if (rename(temporary, path) != 0) {
+            qemu_log_mask(LOG_UNIMP, "play.eve: cannot publish %s\n", path);
+        }
+    }
 }
 
 static void play_eve_process_cmd(uint8_t *mem, uint16_t *read_pos,
@@ -1097,12 +1178,42 @@ static void play_k66_input_event(DeviceState *dev, QemuConsole *src,
             return;
         }
         play_k66_key_event(s, 0, code | (key->down ? 0x80 : 0));
+    } else if (event->type == INPUT_EVENT_KIND_ABS) {
+        InputMoveEvent *move = event->u.abs.data;
+        int value = qemu_input_scale_axis(move->value, INPUT_EVENT_ABS_MIN,
+                                          INPUT_EVENT_ABS_MAX, 0,
+                                          (move->axis == INPUT_AXIS_X ?
+                                           PLAY_PANEL_W : PLAY_PANEL_H) - 1);
+        if (move->axis == INPUT_AXIS_X) {
+            s->pointer_x = value;
+        } else if (move->axis == INPUT_AXIS_Y) {
+            s->pointer_y = value;
+        }
+    } else if (event->type == INPUT_EVENT_KIND_BTN) {
+        InputBtnEvent *btn = event->u.btn.data;
+        unsigned bus;
+        uint8_t code;
+
+        if (btn->button != INPUT_BUTTON_LEFT) {
+            return;
+        }
+        if (s->held_code) {
+            play_k66_key_event(s, s->held_bus, s->held_code);
+            s->held_code = 0;
+        }
+        if (btn->down && play_panel_pad_at(s->pointer_x, s->pointer_y,
+                                           &bus, &code)) {
+            play_k66_key_event(s, bus, code | 0x80);
+            s->held_bus = bus;
+            s->held_code = code;
+        }
     }
 }
 
 static const QemuInputHandler play_k66_input_handler = {
     .name = "Play K66 keypad",
-    .mask = INPUT_EVENT_MASK_KEY,
+    .mask = INPUT_EVENT_MASK_KEY | INPUT_EVENT_MASK_ABS |
+            INPUT_EVENT_MASK_BTN,
     .event = play_k66_input_event,
 };
 
@@ -1905,12 +2016,42 @@ static void play_rt_input_event(DeviceState *dev, QemuConsole *src,
             return;
         }
         play_rt_key_event(s, 0, code | (key->down ? 0x80 : 0));
+    } else if (event->type == INPUT_EVENT_KIND_ABS) {
+        InputMoveEvent *move = event->u.abs.data;
+        int value = qemu_input_scale_axis(move->value, INPUT_EVENT_ABS_MIN,
+                                          INPUT_EVENT_ABS_MAX, 0,
+                                          (move->axis == INPUT_AXIS_X ?
+                                           PLAY_PANEL_W : PLAY_PANEL_H) - 1);
+        if (move->axis == INPUT_AXIS_X) {
+            s->pointer_x = value;
+        } else if (move->axis == INPUT_AXIS_Y) {
+            s->pointer_y = value;
+        }
+    } else if (event->type == INPUT_EVENT_KIND_BTN) {
+        InputBtnEvent *btn = event->u.btn.data;
+        unsigned bus;
+        uint8_t code;
+
+        if (btn->button != INPUT_BUTTON_LEFT) {
+            return;
+        }
+        if (s->held_code) {
+            play_rt_key_event(s, s->held_bus, s->held_code);
+            s->held_code = 0;
+        }
+        if (btn->down && play_panel_pad_at(s->pointer_x, s->pointer_y,
+                                           &bus, &code)) {
+            play_rt_key_event(s, bus, code | 0x80);
+            s->held_bus = bus;
+            s->held_code = code;
+        }
     }
 }
 
 static const QemuInputHandler play_rt_input_handler = {
     .name = "Play RT keypad",
-    .mask = INPUT_EVENT_MASK_KEY,
+    .mask = INPUT_EVENT_MASK_KEY | INPUT_EVENT_MASK_ABS |
+            INPUT_EVENT_MASK_BTN,
     .event = play_rt_input_event,
 };
 

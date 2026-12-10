@@ -123,9 +123,9 @@ ui-smoke` checks that all three fifth-swap lists include handles 8, 11, and
    `PLAY_EVE_SNAPSHOT_MAX` above two captures later swaps (up to 32) for
    diagnosis. The previous Play+ MemManage fault at `0x600c4c5c` no longer
    occurs after USB1 capability modeling.
-3. Model live control inputs and subsequent UI frames.
-4. Once the panel devices exist, use the same display and LED state as the
-   graphic skin and headless screenshot path.
+3. Extend live controls beyond the 160 pads: screen keys, knobs, encoder, and
+   LEDs, then verify their effects on subsequent UI frames.
+4. Complete the graphic skin with the full EVE display and LED state.
 
 These are observable emulator checkpoints, not evidence that the real devices
 behave identically. Hardware validation remains a separate step.
@@ -136,4 +136,11 @@ model. K66's PORTE.26 raises IRQ63, and the stock driver reads KEY_LCK_EC and
 KEY_EVENT_A over I2C0. RT's GPIO2.30 raises IRQ83 for the equivalent LPI2C1
 path. `make -C emulator input-smoke` verifies both events, a new EVE swap,
 and no reset request on all three machines. This is an initial keyboard route,
-not yet the complete Play control map.
+not yet the complete Play control map. Moth's K66 160-pad mapping occurs
+byte-for-byte in all three stock firmware images. The schematic graphic panel
+uses that mapping to convert 20 by 8 mouse positions to left or right TCA8418
+scancodes. `make -C emulator panel-input-smoke` confirms a press and release
+on each keypad bus for K66, RT Play, and Play+. The live panel reads an
+atomically published EVE RAM_G/RAM_DL snapshot on each swap and uses the same
+headless renderer as the screenshot checks. Its display is still partial and
+the drawn non-pad controls are placeholders.

@@ -37,14 +37,15 @@ also submits its first display swap. The
 first lists clear the panel to black, then all three submit drawing commands
 and a second display swap through the FT81x command FIFO. With an attached
 FAT32 card, all three build main-screen display lists and issue menu labels.
-The QEMU display remains headless and its renderer is incomplete.
+The EVE renderer remains incomplete, but a local graphic panel can display
+its current output and send pad clicks to the stock firmware.
 
 `make -C emulator frames` captures the second EVE swap from each stock image
 and writes `emulator/.build/frames/play-*.ppm`. Its headless renderer handles
 the observed bitmap, custom-font text, lines, rectangles, and clear
 instructions. All three second frames show the same centered Polyend startup
-bitmap. Later swaps can contain stock menu text, but full EVE graphics and
-live panel input remain incomplete.
+bitmap. Later swaps can contain stock menu text; full EVE graphics remain
+incomplete.
 The binary `*.swap2.peve` files beside the PPMs contain the 1 MiB EVE RAM_G
 and 8 KiB RAM_DL snapshot for further renderer work.
 
@@ -59,7 +60,26 @@ On K66, the TCA8418 event FIFO is read over I2C0 after a PORTE IRQ63; on RT
 Play and Play+, it is read over LPI2C1 after a GPIO2 IRQ83. `make -C emulator
 input-smoke` sends `sendkey 1` through the QEMU monitor and checks that press
 and release reach each stock firmware, cause another display swap, and do not
-request a reset. The full control map and graphic panel remain ahead.
+request a reset. Moth's tested 160-pad keymap is also present byte-for-byte
+in all three stock images. `make -C emulator panel-input-smoke` clicks the
+first and last pads and verifies both keypad buses on all three boards.
+
+Run the schematic graphic panel after `make -C emulator build` and
+`make -C emulator fat32-smoke`:
+
+```sh
+make -C emulator panel MACHINE=play-k66
+make -C emulator panel MACHINE=play-rt
+make -C emulator panel MACHINE=play-plus
+```
+
+The panel runs the selected stock firmware in QEMU, displays the latest EVE
+frame, and sends mouse clicks on the 20 by 8 pad grid as press and release
+events. Number keys 1 through 0 send the original ten left-keypad scancodes.
+Its screen keys, knobs, encoder, and LEDs are schematic placeholders for now.
+The display can omit graphics the current EVE renderer does not yet support.
+Closing the window terminates its QEMU process. The panel and its local
+snapshots are under `emulator/.build/panel/`.
 
 `make -C emulator card-smoke` attaches a generated blank 64 MiB card to each
 profile and checks stock SD commands. The QEMU card-backed controller is
@@ -82,8 +102,9 @@ The pinned QEMU commit is `6e9a825c1d4e7b62d072e99a89ecd1a74c7f0d55`.
 The emulator's machine source is GPL-2.0-or-later because it links into QEMU.
 
 See [BOOT_MILESTONES.md](BOOT_MILESTONES.md) for the observed reset trace and
-the next stock firmware checkpoints. An interactive Play graphic skin is a
-later epic task, after the panel input, display, and LED devices exist. It can
-then render the same device state used by headless runs.
+the next stock firmware checkpoints. The graphic skin now uses the same EVE
+snapshot and keypad event paths as the headless checks.
 For display diagnosis, set `PLAY_EVE_SNAPSHOT_MAX` to a value from 2 through 32
-alongside `PLAY_EVE_SNAPSHOT=<prefix>` to capture later EVE swaps.
+alongside `PLAY_EVE_SNAPSHOT=<prefix>` to capture later EVE swaps, or set
+`PLAY_EVE_SNAPSHOT_LATEST=1` to atomically publish a live
+`<prefix>.latest.peve` snapshot at every swap.

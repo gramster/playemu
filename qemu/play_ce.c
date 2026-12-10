@@ -79,6 +79,27 @@ static const uint8_t play_button_mux_code[12] = {
 };
 static const uint8_t play_encoder_cw[5] = {3, 2, 0, 1, 3};
 static const uint8_t play_encoder_ccw[5] = {3, 1, 0, 2, 3};
+static const uint16_t play_knob_a[4] = {0, 0x800, 0xfff, 0x800};
+static const uint16_t play_knob_b[4] = {0x800, 0xfff, 0x800, 0};
+static const uint16_t play_knob_x[5] = {839, 1049, 1259, 1470, 1680};
+static const uint16_t play_knob_y[3] = {175, 370, 565};
+
+static int play_panel_knob_at(int x, int y)
+{
+    int sx = x * 3 / 2;
+    int sy = y * 3 / 2;
+
+    for (unsigned row = 0; row < 3; row++) {
+        if (sy >= play_knob_y[row] && sy < play_knob_y[row] + 100) {
+            for (unsigned col = 0; col < 5; col++) {
+                if (sx >= play_knob_x[col] && sx < play_knob_x[col] + 100) {
+                    return row * 5 + col;
+                }
+            }
+        }
+    }
+    return -1;
+}
 
 static int play_panel_button_at(int x, int y)
 {
@@ -145,9 +166,12 @@ typedef struct PlayK66I2CBus {
 
 typedef struct PlayK66ADC {
     MemoryRegion mr;
+    struct PlayK66Machine *machine;
     unsigned index;
     uint32_t regs[28];
     unsigned conversions;
+    uint8_t sampled_mux;
+    uint8_t sampled_axis;
 } PlayK66ADC;
 
 typedef struct PlaySDController {
@@ -207,6 +231,9 @@ typedef struct PlayK66Machine {
     int encoder_direction;
     unsigned encoder_phase;
     unsigned encoder_sampled_phase;
+    uint8_t knob_phase[15];
+    int last_knob;
+    unsigned knob_sample_logs;
     bool spi2_cs_active;
     unsigned spi2_transaction_byte;
     uint32_t spi2_transaction_addr;
@@ -258,6 +285,11 @@ typedef struct PlayRTI2CBus {
 
 typedef struct PlayRTADC {
     MemoryRegion mr;
+    struct PlayRTMachine *machine;
+    unsigned index;
+    uint16_t result;
+    uint8_t sampled_mux;
+    uint8_t sampled_axis;
     uint32_t regs[24];
 } PlayRTADC;
 
@@ -314,6 +346,8 @@ typedef struct PlayRTMachine {
     uint32_t gpio1_regs[36];
     MemoryRegion gpio2;
     uint32_t gpio2_regs[36];
+    MemoryRegion gpio3;
+    uint32_t gpio3_regs[36];
     QemuInputHandlerState *input_handler;
     int pointer_x;
     int pointer_y;
@@ -321,6 +355,9 @@ typedef struct PlayRTMachine {
     uint8_t held_button;
     unsigned held_bus;
     unsigned button_sample_logs;
+    uint8_t knob_phase[15];
+    int last_knob;
+    unsigned knob_sample_logs;
 } PlayRTMachine;
 
 #define TYPE_PLAY_K66_MACHINE MACHINE_TYPE_NAME("play-k66")
@@ -939,6 +976,16 @@ static const MemoryRegionOps play_k66_i2s_ops = {
 static uint64_t play_k66_adc_read(void *opaque, hwaddr offset, unsigned size)
 {
     PlayK66ADC *adc = opaque;
+    PlayK66Machine *s = adc->machine;
+
+    if (offset == 0x10 && adc->index == 1 &&
+        s->last_knob == adc->sampled_mux &&
+        s->knob_sample_logs++ < 8) {
+        qemu_log_mask(LOG_UNIMP,
+                      "play-k66.adc1: knob %u axis %u raw %u\n",
+                      adc->sampled_mux, adc->sampled_axis,
+                      adc->regs[4]);
+    }
     return adc->regs[offset / 4];
 }
 
@@ -948,6 +995,17 @@ static void play_k66_adc_write(void *opaque, hwaddr offset,
     PlayK66ADC *adc = opaque;
     if (offset == 0 || offset == 4) {
         adc->regs[offset / 4] = value | 0x80; /* SC1.COCO: result ready. */
+        if (adc->index == 1 && offset == 0) {
+            unsigned channel = value & 31;
+            unsigned mux = (adc->machine->gpio_a_pdor >> 25) & 15;
+            if (mux < 15 && (channel == 11 || channel == 7)) {
+                adc->sampled_mux = mux;
+                adc->sampled_axis = channel == 7;
+                adc->regs[4] = (channel == 11 ?
+                                play_knob_a[adc->machine->knob_phase[mux]] :
+                                play_knob_b[adc->machine->knob_phase[mux]]) << 4;
+            }
+        }
         if (adc->conversions++ < 4) {
             qemu_log_mask(LOG_UNIMP,
                           "play-k66.adc%u: conversion complete channel %u\n",
@@ -1428,6 +1486,15 @@ static void play_k66_input_event(DeviceState *dev, QemuConsole *src,
                 if (!timer_pending(s->encoder_timer)) {
                     play_k66_encoder_tick(s);
                 }
+            } else {
+                int knob = play_panel_knob_at(s->pointer_x, s->pointer_y);
+                if (knob >= 0) {
+                    s->knob_phase[knob] =
+                        (s->knob_phase[knob] +
+                         (btn->button == INPUT_BUTTON_WHEEL_UP ? 1 : 3)) & 3;
+                    s->last_knob = knob;
+                    s->knob_sample_logs = 0;
+                }
             }
             return;
         }
@@ -1600,6 +1667,9 @@ static void play_k66_init(MachineState *machine)
     DeviceState *core;
     Clock *clock = clock_new(OBJECT(machine), "coreclk");
 
+    memset(s->knob_phase, 1, sizeof(s->knob_phase));
+    s->last_knob = -1;
+
     play_ram(&s->flash, "play-k66.flash", 0, 2 * MiB);
     play_ram(&s->sram_l, "play-k66.sram-l",
              0x1fff0000, 64 * KiB);
@@ -1698,6 +1768,7 @@ static void play_k66_init(MachineState *machine)
     }
     for (unsigned i = 0; i < 2; i++) {
         PlayK66ADC *adc = &s->adc[i];
+        adc->machine = s;
         adc->index = i;
         memory_region_init_io(&adc->mr, OBJECT(machine), &play_k66_adc_ops,
                               adc, i ? "play-k66.adc1" : "play-k66.adc0",
@@ -2017,12 +2088,20 @@ static const MemoryRegionOps play_rt_lpi2c_ops = {
 static uint64_t play_rt_adc_read(void *opaque, hwaddr offset, unsigned size)
 {
     PlayRTADC *adc = opaque;
+    PlayRTMachine *s = adc->machine;
 
     if (offset == 0x20) {
         return 1; /* HS.COCO0: software conversion complete. */
     }
     if (offset >= 0x24 && offset < 0x44) {
-        return 0x800; /* Neutral 12-bit control value. */
+        if (offset == 0x24 && adc->index == 1 &&
+            s->last_knob == adc->sampled_mux &&
+            s->knob_sample_logs++ < 8) {
+            qemu_log_mask(LOG_UNIMP,
+                          "play-rt.adc1: knob %u axis %u raw %u\n",
+                          adc->sampled_mux, adc->sampled_axis, adc->result);
+        }
+        return offset == 0x24 && adc->index == 1 ? adc->result : 0x800;
     }
     return adc->regs[offset >> 2];
 }
@@ -2032,6 +2111,24 @@ static void play_rt_adc_write(void *opaque, hwaddr offset,
 {
     PlayRTADC *adc = opaque;
     adc->regs[offset >> 2] = value;
+    if (offset == 0 && adc->index == 1) {
+        PlayRTMachine *s = adc->machine;
+        uint32_t select = s->gpio2_regs[0];
+        unsigned mux = ((select >> 25) & 1) |
+                       (((select >> 24) & 1) << 1) |
+                       (((select >> 16) & 1) << 2) |
+                       (((select >> 17) & 1) << 3);
+        unsigned channel = value & 31;
+        if (mux < 15 && (channel == 13 || channel == 5)) {
+            adc->sampled_mux = mux;
+            adc->sampled_axis = channel == 5;
+            adc->result = channel == 13 ?
+                          play_knob_a[s->knob_phase[mux]] :
+                          play_knob_b[s->knob_phase[mux]];
+        } else {
+            adc->result = 0x800;
+        }
+    }
     if (offset == 0x48) {
         adc->regs[offset >> 2] &= ~0x80u; /* GC.CAL self-clears. */
     }
@@ -2303,6 +2400,40 @@ static const MemoryRegionOps play_rt_gpio2_ops = {
     .valid.max_access_size = 4,
 };
 
+static uint64_t play_rt_gpio3_read(void *opaque, hwaddr offset, unsigned size)
+{
+    PlayRTMachine *s = opaque;
+
+    if (offset == 0) {
+        uint32_t inputs = s->usdhc1.device ? ~(1u << 2) : UINT32_MAX;
+        uint32_t direction = s->gpio3_regs[1];
+        return (s->gpio3_regs[0] & direction) | (inputs & ~direction);
+    }
+    return s->gpio3_regs[offset >> 2];
+}
+
+static void play_rt_gpio3_write(void *opaque, hwaddr offset,
+                                uint64_t value, unsigned size)
+{
+    PlayRTMachine *s = opaque;
+
+    switch (offset) {
+    case 0x00: s->gpio3_regs[0] = value; break;
+    case 0x84: s->gpio3_regs[0] |= value; break;
+    case 0x88: s->gpio3_regs[0] &= ~value; break;
+    case 0x8c: s->gpio3_regs[0] ^= value; break;
+    default: s->gpio3_regs[offset >> 2] = value; break;
+    }
+}
+
+static const MemoryRegionOps play_rt_gpio3_ops = {
+    .read = play_rt_gpio3_read,
+    .write = play_rt_gpio3_write,
+    .endianness = DEVICE_NATIVE_ENDIAN,
+    .valid.min_access_size = 4,
+    .valid.max_access_size = 4,
+};
+
 static void play_rt_key_event(PlayRTMachine *s, unsigned bus_index,
                               uint8_t event)
 {
@@ -2357,6 +2488,15 @@ static void play_rt_input_event(DeviceState *dev, QemuConsole *src,
             if (play_panel_button_at(s->pointer_x, s->pointer_y) == 6) {
                 s->enc1_position += btn->button == INPUT_BUTTON_WHEEL_UP ?
                                     4u : -4u;
+            } else {
+                int knob = play_panel_knob_at(s->pointer_x, s->pointer_y);
+                if (knob >= 0) {
+                    s->knob_phase[knob] =
+                        (s->knob_phase[knob] +
+                         (btn->button == INPUT_BUTTON_WHEEL_UP ? 1 : 3)) & 3;
+                    s->last_knob = knob;
+                    s->knob_sample_logs = 0;
+                }
             }
             return;
         }
@@ -2408,6 +2548,9 @@ static void play_rt_common_init(MachineState *machine, hwaddr image_base)
     PlayRTMachine *s = (PlayRTMachine *)machine;
     DeviceState *core;
     Clock *clock = clock_new(OBJECT(machine), "coreclk");
+
+    memset(s->knob_phase, 1, sizeof(s->knob_phase));
+    s->last_knob = -1;
 
     s->i2c[0].codec_regs[0] = 0xa011; /* SGTL5000 CHIP_ID, revision 0x11. */
     s->gpio1_regs[0] = 1u << 28; /* FT81x chip select idles high. */
@@ -2474,6 +2617,9 @@ static void play_rt_common_init(MachineState *machine, hwaddr image_base)
                                             0x403f0000 + i * 0x4000,
                                             &bus->mr, 1);
         PlayRTADC *adc = &s->adc[i];
+        adc->machine = s;
+        adc->index = i + 1;
+        adc->result = 0x800;
         memory_region_init_io(&adc->mr, OBJECT(machine), &play_rt_adc_ops,
                               adc, i ? "play-rt.adc2" : "play-rt.adc1", 0x60);
         memory_region_add_subregion_overlap(get_system_memory(),
@@ -2497,6 +2643,10 @@ static void play_rt_common_init(MachineState *machine, hwaddr image_base)
                           s, "play-rt.gpio2", 0x90);
     memory_region_add_subregion_overlap(get_system_memory(), 0x401bc000,
                                         &s->gpio2, 1);
+    memory_region_init_io(&s->gpio3, OBJECT(machine), &play_rt_gpio3_ops,
+                          s, "play-rt.gpio3", 0x90);
+    memory_region_add_subregion_overlap(get_system_memory(), 0x401c0000,
+                                        &s->gpio3, 1);
     memory_region_init_io(&s->usb1_cap, OBJECT(machine),
                           &play_rt_usb1_cap_ops, s,
                           "play-rt.usb1-dccparams", 4);

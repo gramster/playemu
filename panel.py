@@ -14,7 +14,8 @@ from pathlib import Path
 
 from eve_frame import HEIGHT, WIDTH, load_snapshot, render
 from skin.layout import (PAD_H, PAD_W, PAD_X, PAD_Y, PANEL_H, PANEL_W,
-                         SCREEN_X, SCREEN_Y, ENCODER, hit_pad, scaled)
+                         SCREEN_X, SCREEN_Y, ENCODER, KNOB_X, KNOB_Y,
+                         KNOB_SIZE, hit_pad, scaled)
 
 
 MACHINES = ("play-k66", "play-rt", "play-plus")
@@ -152,7 +153,11 @@ class Panel:
         x, y = event.x * self.view_divisor, event.y * self.view_divisor
         sx, sy = x * 3 // 2, y * 3 // 2
         bx, by, bw, bh = ENCODER
-        if not (bx <= sx < bx + bw and by <= sy < by + bh):
+        over_encoder = bx <= sx < bx + bw and by <= sy < by + bh
+        over_knob = any(kx <= sx < kx + KNOB_SIZE and
+                        ky <= sy < ky + KNOB_SIZE
+                        for ky in KNOB_Y for kx in KNOB_X)
+        if not (over_encoder or over_knob):
             return
         direction = (event.delta if hasattr(event, "delta") and event.delta
                      else (1 if event.num == 4 else -1))

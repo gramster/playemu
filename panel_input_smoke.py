@@ -10,7 +10,8 @@ from pathlib import Path
 
 from eve_frame import RAM_DL_BYTES, RAM_G_BYTES
 from skin.layout import (ENCODER, LEFT_BUTTONS, PAD_H, PAD_W, PAD_X, PAD_Y,
-                         PANEL_H, PANEL_W, RIGHT_BUTTONS, SCREEN_H,
+                         PANEL_H, PANEL_W, RIGHT_BUTTONS, KNOB_X, KNOB_Y,
+                         KNOB_SIZE, SCREEN_H,
                          SCREEN_W, hit_pad, scaled)
 
 
@@ -149,14 +150,38 @@ def check(qemu, firmware, card, machine, out_dir):
                         time.sleep(0.1)
                     else:
                         raise RuntimeError(f"{machine} did not read encoder {expected}")
+            for knob, kx, ky in ((0, KNOB_X[0], KNOB_Y[0]),
+                                 (14, KNOB_X[-1], KNOB_Y[-1])):
+                x, y = scaled(kx + KNOB_SIZE // 2), scaled(ky + KNOB_SIZE // 2)
+                axes = [{"type": "abs", "data": {"axis": axis, "value":
+                         round(value * 32767 / (extent - 1))}}
+                        for axis, value, extent in (("x", x, PANEL_W),
+                                                    ("y", y, PANEL_H))]
+                send(proc, {"execute": "input-send-event", "arguments": {
+                    "events": axes + [
+                        {"type": "btn", "data": {"button": "wheel-up",
+                                                 "down": True}},
+                        {"type": "btn", "data": {"button": "wheel-up",
+                                                 "down": False}}]}})
+                source = ("play-k66.adc1" if machine == "play-k66" else
+                          "play-rt.adc1")
+                raw = 65520 if machine == "play-k66" else 4095
+                expected = f"{source}: knob {knob} axis 0 raw {raw}"
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline and proc.poll() is None:
+                    if expected in trace.read_text(errors="replace"):
+                        break
+                    time.sleep(0.1)
+                else:
+                    raise RuntimeError(f"{machine} did not sample knob {knob}")
             if "addr 0xd0c data 0x5fa0004" in trace.read_text(errors="replace"):
                 raise RuntimeError(f"{machine} requested a reset after panel input")
         finally:
             if proc.poll() is None:
                 proc.terminate()
             proc.wait(timeout=3)
-    print(f"Stock {machine} polled left and right pad press/release, "
-          "screen, encoder-push, and right buttons, and both encoder directions")
+    print(f"Stock {machine} polled both pad buses, screen/encoder/right "
+          "buttons, both encoder directions, and knob slots 0 and 14")
 
 
 def main():

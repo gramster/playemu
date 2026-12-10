@@ -123,8 +123,8 @@ ui-smoke` checks that all three fifth-swap lists include handles 8, 11, and
    `PLAY_EVE_SNAPSHOT_MAX` above two captures later swaps (up to 32) for
    diagnosis. The previous Play+ MemManage fault at `0x600c4c5c` no longer
    occurs after USB1 capability modeling.
-3. Extend live controls beyond the 160 pads: screen keys, knobs, encoder, and
-   LEDs, then verify their effects on subsequent UI frames.
+3. Verify the behavior of every screen key, knob, and encoder action in the
+   stock UI, and model the pad and button LEDs.
 4. Complete the graphic skin with the full EVE display and LED state.
 
 These are observable emulator checkpoints, not evidence that the real devices
@@ -146,7 +146,7 @@ headless renderer as the screenshot checks. The measured 1536×1128 faceplate
 places the 320×240 screen at native 1:1 pixels, with pad and control locations
 derived from the supplied 2304×1692 line image and colors from the supplied
 photo. Its display is still partial; knob rotation and LEDs remain visual
-placeholders.
+placeholders, although wheel input over each knob now reaches the ADC model.
 
 K66 stock also polls the 12-way function-button mux through GPIOA. Moth's
 tested select table maps five screen keys, six right buttons, and encoder push
@@ -159,7 +159,7 @@ that wiring. `panel-input-smoke` verifies a screen key (channel 0, code 2),
 encoder push (channel 6, code 12), and a right key (channel 10, code 10) in
 each stock image, along with pad events on both keypad buses and no reset.
 The guest GPIO poll is verified; full behavioral effects of every button
-and the 15 knobs/rotary encoder still need coverage.
+still need coverage.
 
 The K66 model now supplies the main rotary encoder's pulled-up PTA12/PTA13
 quadrature inputs. Scrolling over the encoder in the graphic panel schedules
@@ -182,6 +182,22 @@ An exploratory before/after render with a populated card showed 53,370 RGB
 channel changes after one encoder step on each RT image. K66's idle screen
 showed no repeatable pixel change after one step; a control may need to be
 selected first.
+
+The stock K66 firmware samples ADC1 channels 11 and 7 for the two analog
+axes of the 15-way knob mux; RT Play and Play+ sample ADC1 channels 13 and 5.
+The emulator supplies four stable quadrature phase pairs to the selected
+mux slot and advances a slot when the user scrolls over its knob. The panel
+input check observes updated ADC samples for slots 0 and 14 on all three
+boards. `knob-ui-smoke` waits for the main UI to settle, checks that its
+rendered pixels stay fixed without input, and then turns knob 5 three times.
+The resulting RGB channel differences are 50,106 on K66, 9,279 on RT Play,
+and 53,370 on Play+. This verifies visible stock UI response for a
+representative parameter knob on each device; other knob actions and touch
+sensing remain to be checked.
+RT stock also polls GPIO3 pin 2 for active-low SD card detect, as recorded by
+FreePlay's virtual device. The QEMU GPIO3 model now reports the pin low when
+a card is attached and high otherwise. This keeps Play+ input tracing from
+flooding its log with repeated unimplemented GPIO3 reads.
 
 ## FreePlay reference
 

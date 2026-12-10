@@ -82,8 +82,11 @@ Its native 1536×1128 image contains a pixel-exact 320×240 screen. The window
 halves the preview on smaller desktops; `python3 panel.py --full-size` forces
 native size when run from the emulator directory. Screen/right buttons and
 encoder push now reach the stock 12-way GPIO mux on all three boards: GPIOA
-on K66, GPIO2 selects plus GPIO1 input on RT Play and Play+. Knob rotation,
-main encoder rotation, and LEDs are still pending.
+on K66, GPIO2 selects plus GPIO1 input on RT Play and Play+. Scroll over the
+main encoder or any of the 15 knobs to turn it. K66 receives encoder pin
+interrupts; RT Play and Play+ read the ENC1 position counter. The knobs feed
+the stock ADC channels behind the shared 15-slot mux. Knob graphics and LEDs
+remain placeholders.
 The display can omit graphics the current EVE renderer does not yet support.
 Closing the window terminates its QEMU process. The panel and its local
 snapshots are under `emulator/.build/panel/`.
@@ -97,6 +100,9 @@ writable MBR/FAT32 cards and verifies that all three images create
 `FIRMWARE`, `SAMPLES`, and `PROJECTS`; Play+ also creates `PATCHES`. The check
 then reboots each image against its populated card and observes sector reads.
 It also checks that none requests a software reset during the second boot.
+`make -C emulator knob-ui-smoke` waits for each stock main screen to settle,
+then verifies that turns on knob 5 change rendered pixels while the idle
+screen remains fixed.
 
 The `play-k66` skeleton maps 2 MiB flash, 64 KiB lower SRAM, 192 KiB upper
 SRAM, 32 MiB external SDRAM, and the K66 peripheral window. The RT machines

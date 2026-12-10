@@ -80,8 +80,10 @@ The faceplate uses measured control positions from the supplied line image and
 colors/material from the supplied photo; see [skin measurements](skin/README.md).
 Its native 1536×1128 image contains a pixel-exact 320×240 screen. The window
 halves the preview on smaller desktops; `python3 panel.py --full-size` forces
-native size when run from the emulator directory. Screen keys, knobs,
-encoder, and LEDs are drawn but their hardware behavior is still pending.
+native size when run from the emulator directory. Screen/right buttons and
+encoder push now reach the stock 12-way GPIO mux on all three boards: GPIOA
+on K66, GPIO2 selects plus GPIO1 input on RT Play and Play+. Knob rotation,
+main encoder rotation, and LEDs are still pending.
 The display can omit graphics the current EVE renderer does not yet support.
 Closing the window terminates its QEMU process. The panel and its local
 snapshots are under `emulator/.build/panel/`.

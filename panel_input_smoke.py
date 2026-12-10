@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise both stock TCA8418 buses through the graphic panel coordinates."""
+"""Exercise stock keypad buses and button mux through graphic panel coordinates."""
 
 import argparse
 import json
@@ -9,8 +9,9 @@ import time
 from pathlib import Path
 
 from eve_frame import RAM_DL_BYTES, RAM_G_BYTES
-from skin.layout import (PAD_H, PAD_W, PAD_X, PAD_Y, PANEL_H, PANEL_W,
-                         SCREEN_H, SCREEN_W, hit_pad, scaled)
+from skin.layout import (ENCODER, LEFT_BUTTONS, PAD_H, PAD_W, PAD_X, PAD_Y,
+                         PANEL_H, PANEL_W, RIGHT_BUTTONS, SCREEN_H,
+                         SCREEN_W, hit_pad, scaled)
 
 
 SNAPSHOT_SIZE = 12 + RAM_G_BYTES + RAM_DL_BYTES
@@ -27,13 +28,17 @@ def send(proc, payload):
             return
 
 
-def click(proc, trace, source, codes, x, y):
+def pointer(proc, x, y, down):
     axes = [{"type": "abs", "data": {"axis": axis, "value":
              round(value * 32767 / (extent - 1))}}
             for axis, value, extent in (("x", x, PANEL_W), ("y", y, PANEL_H))]
+    send(proc, {"execute": "input-send-event", "arguments": {"events":
+         axes + [{"type": "btn", "data": {"button": "left", "down": down}}]}})
+
+
+def click(proc, trace, source, codes, x, y):
     for down in (True, False):
-        send(proc, {"execute": "input-send-event", "arguments": {"events":
-             axes + [{"type": "btn", "data": {"button": "left", "down": down}}]}})
+        pointer(proc, x, y, down)
         expected = f"{source}: keypad event {codes[not down]}"
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline and proc.poll() is None:
@@ -78,11 +83,34 @@ def check(qemu, firmware, card, machine, out_dir):
                 (scaled(PAD_X[-1] + PAD_W // 2), scaled(PAD_Y[-1] + PAD_H // 2),
                  sources[1], ("93", "13"))):
                 click(proc, trace, source, codes, x, y)
+            source = ("play-k66.gpio-a" if machine == "play-k66" else
+                      "play-rt.gpio1")
+            for box, channel, code in ((LEFT_BUTTONS[0], 0, 2),
+                                       (ENCODER, 6, 12),
+                                       (RIGHT_BUTTONS[-1], 10, 10)):
+                bx, by, bw, bh = box
+                x, y = scaled(bx + bw // 2), scaled(by + bh // 2)
+                pointer(proc, x, y, True)
+                try:
+                    expected = (f"{source}: active button channel {channel}, "
+                                f"mux code {code}")
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline and proc.poll() is None:
+                        if expected in trace.read_text(errors="replace"):
+                            break
+                        time.sleep(0.1)
+                    else:
+                        raise RuntimeError(f"{machine} did not poll button {channel}")
+                finally:
+                    pointer(proc, x, y, False)
+            if "addr 0xd0c data 0x5fa0004" in trace.read_text(errors="replace"):
+                raise RuntimeError(f"{machine} requested a reset after panel input")
         finally:
             if proc.poll() is None:
                 proc.terminate()
             proc.wait(timeout=3)
-    print(f"Stock {machine} handled left and right pad press/release")
+    print(f"Stock {machine} handled left and right pad press/release "
+          "and screen, encoder-push, and right buttons")
 
 
 def main():

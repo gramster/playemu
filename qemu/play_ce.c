@@ -60,6 +60,39 @@ static const uint16_t play_pad_y[8] = {
     758, 862, 966, 1071, 1178, 1282, 1386, 1490,
 };
 
+/* Moth K66 button-mux channels: five screen keys, six right keys, encoder.
+ * Source: moth-sdk/libplay/src/hal_buttons_mux.c (MIT), select_table. */
+static const struct {
+    uint16_t x, y, w, h;
+    uint8_t channel;
+} play_panel_buttons[] = {
+    {110, 176, 132, 133, 0}, {1862, 159, 133, 132, 1},
+    {2071, 159, 132, 132, 2}, {110, 375, 132, 133, 3},
+    {1862, 354, 133, 132, 4}, {2071, 354, 132, 132, 5},
+    {118, 557, 116, 116, 6}, {284, 548, 133, 133, 7},
+    {444, 548, 132, 133, 8}, {603, 548, 132, 133, 9},
+    {2071, 548, 132, 133, 10}, {1862, 548, 133, 133, 11},
+};
+static const uint8_t play_button_mux_code[12] = {
+    2, 3, 4, 5, 11, 6, 12, 7, 8, 9, 10, 13,
+};
+
+static int play_panel_button_at(int x, int y)
+{
+    int sx = x * 3 / 2;
+    int sy = y * 3 / 2;
+
+    for (unsigned i = 0; i < ARRAY_SIZE(play_panel_buttons); i++) {
+        if (sx >= play_panel_buttons[i].x &&
+            sx < play_panel_buttons[i].x + play_panel_buttons[i].w &&
+            sy >= play_panel_buttons[i].y &&
+            sy < play_panel_buttons[i].y + play_panel_buttons[i].h) {
+            return play_panel_buttons[i].channel;
+        }
+    }
+    return -1;
+}
+
 static bool play_panel_pad_at(int x, int y, unsigned *bus, uint8_t *code)
 {
     int sx = x * 3 / 2;
@@ -141,6 +174,7 @@ typedef struct PlayK66Machine {
     PlayK66I2CBus i2c[2];
     PlayK66ADC adc[2];
     MemoryRegion spi2;
+    MemoryRegion gpio_a;
     MemoryRegion gpio_d;
     MemoryRegion port_e;
     MemoryRegion gpio_e;
@@ -150,6 +184,7 @@ typedef struct PlayK66Machine {
     int pointer_x;
     int pointer_y;
     uint8_t held_code;
+    uint8_t held_button; /* mux channel plus one; zero means released. */
     unsigned held_bus;
     PlaySDController sdhc;
     uint32_t spi2_regs[32];
@@ -158,6 +193,9 @@ typedef struct PlayK66Machine {
     unsigned spi2_tx_count;
     uint32_t gpio_d_pdor;
     uint32_t gpio_d_pddr;
+    uint32_t gpio_a_pdor;
+    uint32_t gpio_a_pddr;
+    unsigned button_sample_logs;
     bool spi2_cs_active;
     unsigned spi2_transaction_byte;
     uint32_t spi2_transaction_addr;
@@ -264,7 +302,9 @@ typedef struct PlayRTMachine {
     int pointer_x;
     int pointer_y;
     uint8_t held_code;
+    uint8_t held_button;
     unsigned held_bus;
+    unsigned button_sample_logs;
 } PlayRTMachine;
 
 #define TYPE_PLAY_K66_MACHINE MACHINE_TYPE_NAME("play-k66")
@@ -1031,6 +1071,63 @@ static const MemoryRegionOps play_k66_spi2_ops = {
     .valid.max_access_size = 4,
 };
 
+static uint64_t play_k66_gpio_a_read(void *opaque, hwaddr offset,
+                                     unsigned size)
+{
+    PlayK66Machine *s = opaque;
+    unsigned reg = offset & ~3u;
+    uint32_t value = 0;
+
+    if (reg == 0) {
+        value = s->gpio_a_pdor;
+    } else if (reg == 0x10) { /* PDIR: muxed button is active low on PTA29. */
+        value = s->gpio_a_pdor & s->gpio_a_pddr;
+        if (!s->held_button ||
+            ((s->gpio_a_pdor >> 25) & 15) !=
+            play_button_mux_code[s->held_button - 1]) {
+            value |= 1u << 29;
+        } else if (s->button_sample_logs++ < 8) {
+            qemu_log_mask(LOG_UNIMP,
+                          "play-k66.gpio-a: active button channel %u, mux code %u\n",
+                          s->held_button - 1,
+                          play_button_mux_code[s->held_button - 1]);
+        }
+    } else if (reg == 0x14) {
+        value = s->gpio_a_pddr;
+    }
+    return (value >> ((offset & 3) * 8)) & ((1ull << (size * 8)) - 1);
+}
+
+static void play_k66_gpio_a_write(void *opaque, hwaddr offset,
+                                  uint64_t value, unsigned size)
+{
+    PlayK66Machine *s = opaque;
+    unsigned reg = offset & ~3u;
+    unsigned shift = (offset & 3) * 8;
+    uint32_t bits = value << shift;
+    uint32_t mask = ((1ull << (size * 8)) - 1) << shift;
+
+    if (reg == 0) {
+        s->gpio_a_pdor = (s->gpio_a_pdor & ~mask) | bits;
+    } else if (reg == 4) {
+        s->gpio_a_pdor |= bits;
+    } else if (reg == 8) {
+        s->gpio_a_pdor &= ~bits;
+    } else if (reg == 0xc) {
+        s->gpio_a_pdor ^= bits;
+    } else if (reg == 0x14) {
+        s->gpio_a_pddr = (s->gpio_a_pddr & ~mask) | bits;
+    }
+}
+
+static const MemoryRegionOps play_k66_gpio_a_ops = {
+    .read = play_k66_gpio_a_read,
+    .write = play_k66_gpio_a_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+};
+
 static uint64_t play_k66_gpio_d_read(void *opaque, hwaddr offset,
                                      unsigned size)
 {
@@ -1208,11 +1305,18 @@ static void play_k66_input_event(DeviceState *dev, QemuConsole *src,
             play_k66_key_event(s, s->held_bus, s->held_code);
             s->held_code = 0;
         }
+        s->held_button = 0;
         if (btn->down && play_panel_pad_at(s->pointer_x, s->pointer_y,
                                            &bus, &code)) {
             play_k66_key_event(s, bus, code | 0x80);
             s->held_bus = bus;
             s->held_code = code;
+        } else if (btn->down) {
+            int channel = play_panel_button_at(s->pointer_x, s->pointer_y);
+            if (channel >= 0) {
+                s->held_button = channel + 1;
+                s->button_sample_logs = 0;
+            }
         }
     }
 }
@@ -1407,6 +1511,10 @@ static void play_k66_init(MachineState *machine)
                           s, "play-k66.spi2", sizeof(s->spi2_regs));
     memory_region_add_subregion_overlap(get_system_memory(), 0x400ac000,
                                         &s->spi2, 1);
+    memory_region_init_io(&s->gpio_a, OBJECT(machine), &play_k66_gpio_a_ops,
+                          s, "play-k66.gpio-a", 0x18);
+    memory_region_add_subregion_overlap(get_system_memory(), 0x400ff000,
+                                        &s->gpio_a, 1);
     memory_region_init_io(&s->gpio_d, OBJECT(machine), &play_k66_gpio_d_ops,
                           s, "play-k66.gpio-d", 0x18);
     memory_region_add_subregion_overlap(get_system_memory(), 0x400ff0c0,
@@ -1929,7 +2037,27 @@ static const MemoryRegionOps play_rt_lpspi_ops = {
 static uint64_t play_rt_gpio1_read(void *opaque, hwaddr offset, unsigned size)
 {
     PlayRTMachine *s = opaque;
-    return s->gpio1_regs[offset >> 2];
+    uint32_t value = s->gpio1_regs[offset >> 2];
+
+    if (offset == 0) {
+        /* Stock scans the shared 12-way button mux using GPIO2 select pins
+         * 25,24,16,17, then reads active-low GPIO1 pin 14. */
+        unsigned code = ((s->gpio2_regs[0] >> 25) & 1) |
+                        (((s->gpio2_regs[0] >> 24) & 1) << 1) |
+                        (((s->gpio2_regs[0] >> 16) & 1) << 2) |
+                        (((s->gpio2_regs[0] >> 17) & 1) << 3);
+        value |= 1u << 14;
+        if (s->held_button && code ==
+            play_button_mux_code[s->held_button - 1]) {
+            value &= ~(1u << 14);
+            if (s->button_sample_logs++ < 8) {
+                qemu_log_mask(LOG_UNIMP,
+                              "play-rt.gpio1: active button channel %u, mux code %u\n",
+                              s->held_button - 1, code);
+            }
+        }
+    }
+    return value;
 }
 
 static void play_rt_gpio1_write(void *opaque, hwaddr offset,
@@ -2046,11 +2174,18 @@ static void play_rt_input_event(DeviceState *dev, QemuConsole *src,
             play_rt_key_event(s, s->held_bus, s->held_code);
             s->held_code = 0;
         }
+        s->held_button = 0;
         if (btn->down && play_panel_pad_at(s->pointer_x, s->pointer_y,
                                            &bus, &code)) {
             play_rt_key_event(s, bus, code | 0x80);
             s->held_bus = bus;
             s->held_code = code;
+        } else if (btn->down) {
+            int channel = play_panel_button_at(s->pointer_x, s->pointer_y);
+            if (channel >= 0) {
+                s->held_button = channel + 1;
+                s->button_sample_logs = 0;
+            }
         }
     }
 }

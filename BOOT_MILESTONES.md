@@ -145,5 +145,18 @@ atomically published EVE RAM_G/RAM_DL snapshot on each swap and uses the same
 headless renderer as the screenshot checks. The measured 1536×1128 faceplate
 places the 320×240 screen at native 1:1 pixels, with pad and control locations
 derived from the supplied 2304×1692 line image and colors from the supplied
-photo. Its display is still partial and the drawn non-pad controls are
+photo. Its display is still partial; knob rotation and LEDs remain visual
 placeholders.
+
+K66 stock also polls the 12-way function-button mux through GPIOA. Moth's
+tested select table maps five screen keys, six right buttons, and encoder push
+to PTA25–28 select bits and active-low PTA29. The QEMU GPIOA model now returns
+the measured skin's held button on the matching mux code. RT Play and Play+
+contain the exact same 12-entry mux table as 32-bit words in their stock
+images. Their firmware writes mux-code bits 0–3 to GPIO2 pins 25, 24, 16,
+and 17, then samples active-low GPIO1 pin 14. The RT QEMU model reproduces
+that wiring. `panel-input-smoke` verifies a screen key (channel 0, code 2),
+encoder push (channel 6, code 12), and a right key (channel 10, code 10) in
+each stock image, along with pad events on both keypad buses and no reset.
+The guest GPIO poll is verified; full behavioral effects of every button
+and the 15 knobs/rotary encoder still need coverage.

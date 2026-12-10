@@ -65,6 +65,9 @@ typedef struct PlayK66Machine {
     uint8_t *eve_mem;
     unsigned eve_swaps;
     unsigned eve_log_count;
+    unsigned eve_cmd_updates;
+    uint16_t eve_cmd_read;
+    uint16_t eve_dl_offset;
     uint32_t sdhc_regs[64];
     unsigned sdhc_commands;
     bool sdhc_clock_logged;
@@ -123,6 +126,9 @@ typedef struct PlayRTLPSPI {
     uint8_t *eve_mem;
     unsigned swaps;
     unsigned eve_log_count;
+    unsigned eve_cmd_updates;
+    uint16_t eve_cmd_read;
+    uint16_t eve_dl_offset;
 } PlayRTLPSPI;
 
 typedef struct PlayRTMachine {
@@ -172,6 +178,100 @@ static uint32_t play_eve_dl_word(const uint8_t *mem, unsigned word)
     return mem[addr] | ((uint32_t)mem[addr + 1] << 8) |
            ((uint32_t)mem[addr + 2] << 16) |
            ((uint32_t)mem[addr + 3] << 24);
+}
+
+static uint32_t play_eve_cmd_word(const uint8_t *mem, uint16_t pos)
+{
+    unsigned addr = 0x308000 + (pos & 0xffc);
+    return mem[addr] | ((uint32_t)mem[addr + 1] << 8) |
+           ((uint32_t)mem[addr + 2] << 16) |
+           ((uint32_t)mem[addr + 3] << 24);
+}
+
+static void play_eve_process_cmd(uint8_t *mem, uint16_t *read_pos,
+                                 uint16_t write_pos, uint16_t *dl_offset,
+                                 unsigned *swaps, const char *name)
+{
+    unsigned limit = 1024;
+
+    while (*read_pos != write_pos && limit--) {
+        uint32_t word = play_eve_cmd_word(mem, *read_pos);
+        *read_pos = (*read_pos + 4) & 0xfff;
+        if (word == 0xffffff00) { /* CMD_DLSTART */
+            *dl_offset = 0;
+        } else if (word == 0xffffff01) { /* CMD_SWAP */
+            (*swaps)++;
+            qemu_log_mask(LOG_UNIMP,
+                          "%s: display swap %u (CMD_SWAP, DL bytes %u)\n",
+                          name, *swaps, *dl_offset);
+            if (*swaps <= 3) {
+                qemu_log_mask(LOG_UNIMP,
+                              "%s: DL %08x %08x %08x %08x\n", name,
+                              play_eve_dl_word(mem, 0),
+                              play_eve_dl_word(mem, 1),
+                              play_eve_dl_word(mem, 2),
+                              play_eve_dl_word(mem, 3));
+            }
+        } else if (word == 0xffffff1d) { /* CMD_MEMCPY */
+            uint32_t dst = play_eve_cmd_word(mem, *read_pos);
+            uint32_t src = play_eve_cmd_word(mem, (*read_pos + 4) & 0xfff);
+            uint32_t bytes = play_eve_cmd_word(mem, (*read_pos + 8) & 0xfff);
+            *read_pos = (*read_pos + 12) & 0xfff;
+            if (dst < 4 * MiB && src < 4 * MiB &&
+                bytes <= 4 * MiB - dst && bytes <= 4 * MiB - src) {
+                memmove(mem + dst, mem + src, bytes);
+            }
+        } else if (word == 0xffffff1e) { /* CMD_APPEND */
+            uint32_t src = play_eve_cmd_word(mem, *read_pos);
+            uint32_t bytes = play_eve_cmd_word(mem, (*read_pos + 4) & 0xfff);
+            *read_pos = (*read_pos + 8) & 0xfff;
+            if (src < 4 * MiB && bytes <= 4 * MiB - src &&
+                bytes <= 8 * KiB - *dl_offset) {
+                memcpy(mem + 0x300000 + *dl_offset, mem + src, bytes);
+                *dl_offset += bytes;
+            }
+        } else if (word == 0xffffff1c) { /* CMD_MEMZERO */
+            uint32_t dst = play_eve_cmd_word(mem, *read_pos);
+            uint32_t bytes = play_eve_cmd_word(mem, (*read_pos + 4) & 0xfff);
+            *read_pos = (*read_pos + 8) & 0xfff;
+            if (dst < 4 * MiB && bytes <= 4 * MiB - dst) {
+                memset(mem + dst, 0, bytes);
+            }
+        } else if (word == 0xffffff1b) { /* CMD_MEMSET */
+            uint32_t dst = play_eve_cmd_word(mem, *read_pos);
+            uint8_t value = play_eve_cmd_word(mem, (*read_pos + 4) & 0xfff);
+            uint32_t bytes = play_eve_cmd_word(mem, (*read_pos + 8) & 0xfff);
+            *read_pos = (*read_pos + 12) & 0xfff;
+            if (dst < 4 * MiB && bytes <= 4 * MiB - dst) {
+                memset(mem + dst, value, bytes);
+            }
+        } else if (word == 0xffffff3b) { /* CMD_SETBITMAP: three words. */
+            *read_pos = (*read_pos + 12) & 0xfff;
+        } else if (word == 0xffffff0c) { /* CMD_TEXT: x/y, font/options, NUL string. */
+            *read_pos = (*read_pos + 8) & 0xfff;
+            for (unsigned i = 0; i < 256 && *read_pos != write_pos; i++) {
+                uint32_t chars = play_eve_cmd_word(mem, *read_pos);
+                *read_pos = (*read_pos + 4) & 0xfff;
+                if ((chars & 0xff) == 0 || (chars & 0xff00) == 0 ||
+                    (chars & 0xff0000) == 0 || (chars & 0xff000000) == 0) {
+                    break;
+                }
+            }
+        } else if ((word & 0xffffff00) == 0xffffff00) {
+            qemu_log_mask(LOG_UNIMP, "%s: unhandled CMD 0x%08x\n",
+                          name, word);
+        } else if (*dl_offset < 8 * KiB) {
+            unsigned addr = 0x300000 + *dl_offset;
+            for (unsigned i = 0; i < 4; i++) {
+                mem[addr + i] = word >> (i * 8);
+            }
+            *dl_offset += 4;
+        }
+    }
+    mem[0x3020f8] = *read_pos;
+    mem[0x3020f9] = *read_pos >> 8;
+    mem[0x3020fa] = 0;
+    mem[0x3020fb] = 0;
 }
 
 static uint64_t play_k66_mcg_read(void *opaque, hwaddr offset, unsigned size)
@@ -532,7 +632,21 @@ static uint8_t play_k66_eve_transfer(PlayK66Machine *s, uint8_t byte)
                 }
             }
             if (addr >= 0x3020fc && addr < 0x302100) {
-                s->eve_mem[addr - 4] = byte;
+                if (addr == 0x3020ff && s->eve_cmd_updates++ < 20) {
+                    qemu_log_mask(LOG_UNIMP,
+                                  "play-k66.eve: CMD_WRITE=%04x CMD0=%08x CMD1=%08x\n",
+                                  s->eve_mem[0x3020fc] |
+                                  (s->eve_mem[0x3020fd] << 8),
+                                  play_eve_dl_word(s->eve_mem + 0x8000, 0),
+                                  play_eve_dl_word(s->eve_mem + 0x8000, 1));
+                }
+                if (addr == 0x3020ff) {
+                    uint16_t write = s->eve_mem[0x3020fc] |
+                                     (s->eve_mem[0x3020fd] << 8);
+                    play_eve_process_cmd(s->eve_mem, &s->eve_cmd_read,
+                                         write & 0xfff, &s->eve_dl_offset,
+                                         &s->eve_swaps, "play-k66.eve");
+                }
             }
             if (addr >= 0x302000 && addr < 0x303000 &&
                 s->eve_log_count++ < 80) {
@@ -1164,7 +1278,21 @@ static void play_rt_eve_write(PlayRTLPSPI *spi, uint32_t addr, uint8_t byte)
         }
     }
     if (addr >= 0x3020fc && addr < 0x302100) {
-        spi->eve_mem[addr - 4] = byte; /* Coprocessor consumes CMD FIFO. */
+        if (addr == 0x3020ff && spi->eve_cmd_updates++ < 20) {
+            qemu_log_mask(LOG_UNIMP,
+                          "play-rt.eve: CMD_WRITE=%04x CMD0=%08x CMD1=%08x\n",
+                          spi->eve_mem[0x3020fc] |
+                          (spi->eve_mem[0x3020fd] << 8),
+                          play_eve_dl_word(spi->eve_mem + 0x8000, 0),
+                          play_eve_dl_word(spi->eve_mem + 0x8000, 1));
+        }
+        if (addr == 0x3020ff) {
+            uint16_t write = spi->eve_mem[0x3020fc] |
+                             (spi->eve_mem[0x3020fd] << 8);
+            play_eve_process_cmd(spi->eve_mem, &spi->eve_cmd_read,
+                                 write & 0xfff, &spi->eve_dl_offset,
+                                 &spi->swaps, "play-rt.eve");
+        }
     }
     if (addr >= 0x302000 && addr < 0x303000 &&
         spi->eve_log_count++ < 80) {

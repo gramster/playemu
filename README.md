@@ -34,8 +34,9 @@ an audio DMA interrupt, configures the codec, starts ADC conversion, and reads
 FT81x ID over SPI2; RT Play and Play+ initialize their codec
 and keypad buses, read FT81x ID `0x7c`, and submit a first display swap. K66
 also submits its first display swap. The
-first lists clear the panel to black; no usable stock UI has been rendered
-yet. Screen pixels are not rendered by QEMU, and the K66 SDHC currently
+first lists clear the panel to black, then all three submit drawing commands
+and a second display swap through the FT81x command FIFO. No usable stock UI
+has been rendered yet. Screen pixels are not rendered by QEMU, and the K66 SDHC currently
 reports a stable clock with no card inserted.
 
 The `play-k66` skeleton maps 2 MiB flash, 64 KiB lower SRAM, 192 KiB upper

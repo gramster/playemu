@@ -20,7 +20,7 @@ def main():
                             stderr=subprocess.PIPE, text=True, bufsize=1)
     lines = []
     try:
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + 12
         markers = {
             "play-k66": ("offset 0x05200e, value 0xc520",
                          "offset 0x05200e, value 0xd928", "play-k66.i2c0: enabled",
@@ -29,13 +29,16 @@ def main():
                          "play-k66.adc1: conversion complete channel 11",
                          "play-k66.eve: REG_ID -> 0x7c",
                          "play-k66.eve: display swap 1",
+                         "play-k66.eve: display swap 2 (CMD_SWAP",
                          "play-k66.sdhc: clock stable, no card"),
             "play-rt": ("offset 0x00bc004, value 0x0000c520",
                         "offset 0x00bc004, value 0x0000d928",
-                        "REG_ID -> 0x7c", "display swap 1"),
+                        "REG_ID -> 0x7c", "display swap 1",
+                        "display swap 2 (CMD_SWAP"),
             "play-plus": ("offset 0x00bc004, value 0x0000c520",
                           "offset 0x00bc004, value 0x0000d928",
-                          "REG_ID -> 0x7c", "display swap 1"),
+                          "REG_ID -> 0x7c", "display swap 1",
+                          "display swap 2 (CMD_SWAP"),
         }[args.machine]
         while time.monotonic() < deadline and len(lines) < 4000:
             ready, _, _ = select.select([proc.stderr], [], [], 0.1)

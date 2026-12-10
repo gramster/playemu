@@ -31,10 +31,17 @@ chip select. The stock image reads `REG_ID=0x7c`, configures the display, and
 submits its first `REG_DLSWAP`. The first display list is a clear-to-black
 frame (`02000000 26000007 00000000`) on all three boards. A minimal SDHC
 model reports a stable clock and no card at `0x400b1024`, letting the K66
-image proceed into its main loop. `make -C emulator smoke` checks K66's
-post-swap SDHC checkpoint and the first swaps on RT Play and Play+. These
-are boot checkpoints; I2C target register contents,
-audio samples, ADC values, EVE pixels, and SD card contents remain incomplete.
+image proceed into its main loop. All three images then publish drawing
+commands through FT81x `RAM_CMD` and `REG_CMD_WRITE`. The emulator now consumes
+`CMD_DLSTART`, raw display-list words, `CMD_SETBITMAP`, `CMD_TEXT` framing,
+`CMD_MEMCPY`, `CMD_APPEND`, `CMD_MEMZERO`, `CMD_MEMSET`, and `CMD_SWAP`. The
+second swap on every board contains a nonblack display list; RT Play and
+Play+ submit a third. `make -C emulator smoke` checks K66's post-swap SDHC
+checkpoint and the second command swap on all three boards. These are boot
+checkpoints; I2C target register contents,
+audio samples, ADC values, EVE text rendering and pixels, and SD card contents
+remain incomplete. The command interpreter skips `CMD_SETBITMAP` side effects
+and `CMD_TEXT` drawing, so these frames cannot yet be rendered faithfully.
 
 The `play-rt` and `play-plus` QEMU machines execute their own stock reset
 vectors and watchdog unlocks. Play+ copies a nonempty section into ITCM at
@@ -52,7 +59,8 @@ screen pixels, input behavior, SD contents, audio, or device timing.
 ## Next checkpoints
 
 1. Model SD transactions on all boards, beginning with K66's SDHC poll.
-2. Verify EVE display lists and render a headless frame for each board.
+2. Complete the EVE command interpreter, verify display lists, and render a
+   headless frame for each board.
 3. Model live control inputs and subsequent UI frames.
 4. Once the panel devices exist, use the same display and LED state as the
    graphic skin and headless screenshot path.

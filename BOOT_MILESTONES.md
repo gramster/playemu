@@ -26,8 +26,15 @@ then writes the SGTL5000 initialization sequence on I2C0 and accesses I2C2
 targets at addresses `0x34` and `0x28`. Both ADCs complete calibration and
 ADC1 produces conversion-ready status. `make -C emulator smoke` checks the
 watchdog, both I2C controllers, first audio IRQ, codec write, and ADC1
-conversion. These are boot checkpoints; I2C target register contents, audio
-samples, ADC values, and EVE pixels remain incomplete.
+conversion. The SPI2 model handles FT81x transactions through GPIOD pin 15
+chip select. The stock image reads `REG_ID=0x7c`, configures the display, and
+submits its first `REG_DLSWAP`. The first display list is a clear-to-black
+frame (`02000000 26000007 00000000`) on all three boards. A minimal SDHC
+model reports a stable clock and no card at `0x400b1024`, letting the K66
+image proceed into its main loop. `make -C emulator smoke` checks K66's
+post-swap SDHC checkpoint and the first swaps on RT Play and Play+. These
+are boot checkpoints; I2C target register contents,
+audio samples, ADC values, EVE pixels, and SD card contents remain incomplete.
 
 The `play-rt` and `play-plus` QEMU machines execute their own stock reset
 vectors and watchdog unlocks. Play+ copies a nonempty section into ITCM at
@@ -44,10 +51,9 @@ screen pixels, input behavior, SD contents, audio, or device timing.
 
 ## Next checkpoints
 
-1. Model K66 I2C target registers and SPI2/EVE, then drive the image to its
-   first EVE swap.
-2. Verify RT/Play+ EVE display lists and render a headless frame for each.
-3. Model SD transactions, live control inputs, and subsequent UI frames.
+1. Model SD transactions on all boards, beginning with K66's SDHC poll.
+2. Verify EVE display lists and render a headless frame for each board.
+3. Model live control inputs and subsequent UI frames.
 4. Once the panel devices exist, use the same display and LED state as the
    graphic skin and headless screenshot path.
 

@@ -49,6 +49,25 @@ typedef struct PlayK66Machine {
     MemoryRegion ftfe;
     PlayK66I2CBus i2c[2];
     PlayK66ADC adc[2];
+    MemoryRegion spi2;
+    MemoryRegion gpio_d;
+    MemoryRegion sdhc;
+    uint32_t spi2_regs[32];
+    uint32_t spi2_rx;
+    bool spi2_rx_valid;
+    unsigned spi2_tx_count;
+    uint32_t gpio_d_pdor;
+    uint32_t gpio_d_pddr;
+    bool spi2_cs_active;
+    unsigned spi2_transaction_byte;
+    uint32_t spi2_transaction_addr;
+    bool spi2_transaction_write;
+    uint8_t *eve_mem;
+    unsigned eve_swaps;
+    unsigned eve_log_count;
+    uint32_t sdhc_regs[64];
+    unsigned sdhc_commands;
+    bool sdhc_clock_logged;
     MemoryRegion dma;
     MemoryRegion dmamux;
     MemoryRegion i2s0;
@@ -145,6 +164,14 @@ static void play_ram(MemoryRegion *region, const char *name,
 {
     memory_region_init_ram(region, NULL, name, bytes, &error_fatal);
     memory_region_add_subregion(get_system_memory(), base, region);
+}
+
+static uint32_t play_eve_dl_word(const uint8_t *mem, unsigned word)
+{
+    unsigned addr = 0x300000 + word * 4;
+    return mem[addr] | ((uint32_t)mem[addr + 1] << 8) |
+           ((uint32_t)mem[addr + 2] << 16) |
+           ((uint32_t)mem[addr + 3] << 24);
 }
 
 static uint64_t play_k66_mcg_read(void *opaque, hwaddr offset, unsigned size)
@@ -469,6 +496,208 @@ static const MemoryRegionOps play_k66_adc_ops = {
     .valid.max_access_size = 4,
 };
 
+static uint8_t play_k66_eve_transfer(PlayK66Machine *s, uint8_t byte)
+{
+    unsigned index;
+    uint32_t addr;
+
+    if (!s->spi2_cs_active) {
+        return 0xff;
+    }
+    index = s->spi2_transaction_byte++;
+    if (index == 0) {
+        s->spi2_transaction_write = !!(byte & 0x80);
+        s->spi2_transaction_addr = (byte & 0x3f) << 16;
+    } else if (index == 1) {
+        s->spi2_transaction_addr |= byte << 8;
+    } else if (index == 2) {
+        s->spi2_transaction_addr |= byte;
+    } else if (s->spi2_transaction_write) {
+        addr = s->spi2_transaction_addr + index - 3;
+        if (addr < 4 * MiB) {
+            s->eve_mem[addr] = byte;
+            if (addr == 0x302054 && byte) {
+                s->eve_swaps++;
+                s->eve_mem[addr] = 0;
+                qemu_log_mask(LOG_UNIMP,
+                              "play-k66.eve: display swap %u\n",
+                              s->eve_swaps);
+                if (s->eve_swaps <= 2) {
+                    qemu_log_mask(LOG_UNIMP,
+                                  "play-k66.eve: DL %08x %08x %08x %08x\n",
+                                  play_eve_dl_word(s->eve_mem, 0),
+                                  play_eve_dl_word(s->eve_mem, 1),
+                                  play_eve_dl_word(s->eve_mem, 2),
+                                  play_eve_dl_word(s->eve_mem, 3));
+                }
+            }
+            if (addr >= 0x3020fc && addr < 0x302100) {
+                s->eve_mem[addr - 4] = byte;
+            }
+            if (addr >= 0x302000 && addr < 0x303000 &&
+                s->eve_log_count++ < 80) {
+                qemu_log_mask(LOG_UNIMP,
+                              "play-k66.eve: reg[0x%06x] = 0x%02x\n",
+                              addr, byte);
+            }
+        }
+    } else if (index >= 4) {
+        addr = s->spi2_transaction_addr + index - 4;
+        if (addr < 4 * MiB) {
+            if (addr == 0x302000 && s->eve_log_count++ < 80) {
+                qemu_log_mask(LOG_UNIMP,
+                              "play-k66.eve: REG_ID -> 0x%02x\n",
+                              s->eve_mem[addr]);
+            }
+            return s->eve_mem[addr];
+        }
+    }
+    return 0;
+}
+
+static uint64_t play_k66_spi2_read(void *opaque, hwaddr offset, unsigned size)
+{
+    PlayK66Machine *s = opaque;
+
+    if (offset == 0x2c) { /* SR: TX FIFO empty, RX FIFO data ready. */
+        return 0x02000000 | (s->spi2_rx_valid ? 0x80020010 : 0);
+    }
+    if (offset == 0x38) { /* POPR */
+        s->spi2_rx_valid = false;
+        return s->spi2_rx;
+    }
+    return s->spi2_regs[offset / 4];
+}
+
+static void play_k66_spi2_write(void *opaque, hwaddr offset,
+                                uint64_t value, unsigned size)
+{
+    PlayK66Machine *s = opaque;
+
+    if (offset == 0) { /* MCR: retain configuration, clear RX FIFO. */
+        s->spi2_regs[0] = value & ~0x600;
+        if (value & 0x400) {
+            s->spi2_rx_valid = false;
+        }
+    } else if (offset == 0x34) { /* PUSHR */
+        uint8_t byte = value;
+        s->spi2_rx = play_k66_eve_transfer(s, byte);
+        s->spi2_rx_valid = true;
+        if (s->spi2_tx_count++ < 512) {
+            qemu_log_mask(LOG_UNIMP,
+                          "play-k66.spi2: PUSHR byte 0x%02x command 0x%08x\n",
+                          byte, (unsigned)value & 0xffff0000);
+        }
+    } else if (offset != 0x2c) { /* SR is W1C. */
+        s->spi2_regs[offset / 4] = value;
+    }
+}
+
+static const MemoryRegionOps play_k66_spi2_ops = {
+    .read = play_k66_spi2_read,
+    .write = play_k66_spi2_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 4,
+    .valid.max_access_size = 4,
+};
+
+static uint64_t play_k66_gpio_d_read(void *opaque, hwaddr offset,
+                                     unsigned size)
+{
+    PlayK66Machine *s = opaque;
+    uint32_t value = 0;
+    unsigned reg = offset & ~3u;
+
+    if (reg == 0 || reg == 0x10) {
+        value = s->gpio_d_pdor;
+    } else if (reg == 0x14) {
+        value = s->gpio_d_pddr;
+    }
+    return (value >> ((offset & 3) * 8)) & ((1ull << (size * 8)) - 1);
+}
+
+static void play_k66_gpio_d_write(void *opaque, hwaddr offset,
+                                  uint64_t value, unsigned size)
+{
+    PlayK66Machine *s = opaque;
+    uint32_t bits = value << ((offset & 3) * 8);
+    unsigned reg = offset & ~3u;
+    bool was_active = s->spi2_cs_active;
+
+    if (reg == 0) {
+        uint32_t mask = ((1ull << (size * 8)) - 1) << ((offset & 3) * 8);
+        s->gpio_d_pdor = (s->gpio_d_pdor & ~mask) | bits;
+    } else if (reg == 4) {
+        s->gpio_d_pdor |= bits;
+    } else if (reg == 8) {
+        s->gpio_d_pdor &= ~bits;
+    } else if (reg == 0xc) {
+        s->gpio_d_pdor ^= bits;
+    } else if (reg == 0x14) {
+        uint32_t mask = ((1ull << (size * 8)) - 1) << ((offset & 3) * 8);
+        s->gpio_d_pddr = (s->gpio_d_pddr & ~mask) | bits;
+    }
+    s->spi2_cs_active = !(s->gpio_d_pdor & (1u << 15));
+    if (s->spi2_cs_active != was_active) {
+        s->spi2_transaction_byte = 0;
+        if (s->spi2_tx_count < 512) {
+            qemu_log_mask(LOG_UNIMP, "play-k66.eve: CS %s\n",
+                          s->spi2_cs_active ? "low" : "high");
+        }
+    }
+}
+
+static const MemoryRegionOps play_k66_gpio_d_ops = {
+    .read = play_k66_gpio_d_read,
+    .write = play_k66_gpio_d_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+};
+
+static uint64_t play_k66_sdhc_read(void *opaque, hwaddr offset,
+                                   unsigned size)
+{
+    PlayK66Machine *s = opaque;
+    if (offset == 0x24) { /* PRSSTAT: SD clock stable, no card inserted. */
+        if (!s->sdhc_clock_logged) {
+            s->sdhc_clock_logged = true;
+            qemu_log_mask(LOG_UNIMP, "play-k66.sdhc: clock stable, no card\n");
+        }
+        return 0x8;
+    }
+    return s->sdhc_regs[offset / 4];
+}
+
+static void play_k66_sdhc_write(void *opaque, hwaddr offset,
+                                uint64_t value, unsigned size)
+{
+    PlayK66Machine *s = opaque;
+    if (offset == 0x2c) { /* SYSCTL resets self-clear. */
+        s->sdhc_regs[offset / 4] = value & ~0x07000000u;
+    } else if (offset == 0x30) { /* IRQSTAT is write-one-to-clear. */
+        s->sdhc_regs[offset / 4] &= ~value;
+    } else {
+        s->sdhc_regs[offset / 4] = value;
+        if (offset == 0xc) { /* XFERTYP: no card, command times out. */
+            unsigned cmd = (value >> 24) & 0x3f;
+            s->sdhc_regs[0x30 / 4] |= 0x10000;
+            if (s->sdhc_commands++ < 24) {
+                qemu_log_mask(LOG_UNIMP,
+                              "play-k66.sdhc: CMD%u no card\n", cmd);
+            }
+        }
+    }
+}
+
+static const MemoryRegionOps play_k66_sdhc_ops = {
+    .read = play_k66_sdhc_read,
+    .write = play_k66_sdhc_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 4,
+    .valid.max_access_size = 4,
+};
+
 static void play_k66_init(MachineState *machine)
 {
     PlayK66Machine *s = PLAY_K66_MACHINE(machine);
@@ -498,6 +727,9 @@ static void play_k66_init(MachineState *machine)
     s->dma1_irq = qdev_get_gpio_in(core, 1);
     s->audio_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
                                   play_k66_audio_tick, s);
+    s->gpio_d_pdor = 1u << 15; /* EVE CS# deasserted at reset. */
+    s->eve_mem = g_malloc0(4 * MiB);
+    s->eve_mem[0x302000] = 0x7c; /* FT81x REG_ID. */
 
     create_unimplemented_device("play-k66.peripherals", 0x40000000, 0x01000000);
     memory_region_init_io(&s->dma, OBJECT(machine), &play_k66_dma_ops,
@@ -512,6 +744,18 @@ static void play_k66_init(MachineState *machine)
                           s, "play-k66.i2s0", 0x100);
     memory_region_add_subregion_overlap(get_system_memory(), 0x4002f000,
                                         &s->i2s0, 1);
+    memory_region_init_io(&s->spi2, OBJECT(machine), &play_k66_spi2_ops,
+                          s, "play-k66.spi2", sizeof(s->spi2_regs));
+    memory_region_add_subregion_overlap(get_system_memory(), 0x400ac000,
+                                        &s->spi2, 1);
+    memory_region_init_io(&s->gpio_d, OBJECT(machine), &play_k66_gpio_d_ops,
+                          s, "play-k66.gpio-d", 0x18);
+    memory_region_add_subregion_overlap(get_system_memory(), 0x400ff0c0,
+                                        &s->gpio_d, 1);
+    memory_region_init_io(&s->sdhc, OBJECT(machine), &play_k66_sdhc_ops,
+                          s, "play-k66.sdhc", sizeof(s->sdhc_regs));
+    memory_region_add_subregion_overlap(get_system_memory(), 0x400b1000,
+                                        &s->sdhc, 1);
     memory_region_init_io(&s->mcg, OBJECT(machine), &play_k66_mcg_ops,
                           s, "play-k66.mcg", 8);
     memory_region_add_subregion_overlap(get_system_memory(), 0x40064000,
@@ -910,6 +1154,14 @@ static void play_rt_eve_write(PlayRTLPSPI *spi, uint32_t addr, uint8_t byte)
         spi->swaps++;
         spi->eve_mem[addr] = 0; /* Hardware completes the swap. */
         qemu_log_mask(LOG_UNIMP, "play-rt.eve: display swap %u\n", spi->swaps);
+        if (spi->swaps <= 2) {
+            qemu_log_mask(LOG_UNIMP,
+                          "play-rt.eve: DL %08x %08x %08x %08x\n",
+                          play_eve_dl_word(spi->eve_mem, 0),
+                          play_eve_dl_word(spi->eve_mem, 1),
+                          play_eve_dl_word(spi->eve_mem, 2),
+                          play_eve_dl_word(spi->eve_mem, 3));
+        }
     }
     if (addr >= 0x3020fc && addr < 0x302100) {
         spi->eve_mem[addr - 4] = byte; /* Coprocessor consumes CMD FIFO. */
@@ -1181,10 +1433,18 @@ static void play_rt_finalize(Object *obj)
     g_free(s->lpspi3.eve_mem);
 }
 
+static void play_k66_finalize(Object *obj)
+{
+    PlayK66Machine *s = (PlayK66Machine *)obj;
+    timer_free(s->audio_timer);
+    g_free(s->eve_mem);
+}
+
 static const TypeInfo play_k66_machine_info = {
     .name = TYPE_PLAY_K66_MACHINE,
     .parent = TYPE_MACHINE,
     .instance_size = sizeof(PlayK66Machine),
+    .instance_finalize = play_k66_finalize,
     .class_init = play_k66_class_init,
     .interfaces = arm_machine_interfaces,
 };

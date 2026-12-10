@@ -171,6 +171,8 @@ typedef struct PlayRTMachine {
     PlayRTLPSPI lpspi3;
     MemoryRegion gpio1;
     uint32_t gpio1_regs[36];
+    MemoryRegion gpio2;
+    uint32_t gpio2_regs[36];
 } PlayRTMachine;
 
 #define TYPE_PLAY_K66_MACHINE MACHINE_TYPE_NAME("play-k66")
@@ -205,11 +207,13 @@ static void play_eve_snapshot(const uint8_t *mem, uint16_t dl_bytes,
                               unsigned swap)
 {
     const char *prefix = getenv("PLAY_EVE_SNAPSHOT");
+    const char *max_text = getenv("PLAY_EVE_SNAPSHOT_MAX");
+    unsigned max_swap = max_text ? MIN(strtoul(max_text, NULL, 10), 32ul) : 2;
     g_autofree char *path = NULL;
     FILE *file;
     uint8_t size[4];
 
-    if (!prefix || !*prefix || swap != 2) {
+    if (!prefix || !*prefix || swap < 2 || swap > max_swap) {
         return;
     }
     path = g_strdup_printf("%s.swap%u.peve", prefix, swap);
@@ -1526,6 +1530,34 @@ static const MemoryRegionOps play_rt_gpio1_ops = {
     .valid.max_access_size = 4,
 };
 
+static uint64_t play_rt_gpio2_read(void *opaque, hwaddr offset, unsigned size)
+{
+    PlayRTMachine *s = opaque;
+    return s->gpio2_regs[offset >> 2];
+}
+
+static void play_rt_gpio2_write(void *opaque, hwaddr offset,
+                                uint64_t value, unsigned size)
+{
+    PlayRTMachine *s = opaque;
+
+    switch (offset) {
+    case 0x00: s->gpio2_regs[0] = value; break;
+    case 0x84: s->gpio2_regs[0] |= value; break;
+    case 0x88: s->gpio2_regs[0] &= ~value; break;
+    case 0x8c: s->gpio2_regs[0] ^= value; break;
+    default: s->gpio2_regs[offset >> 2] = value; break;
+    }
+}
+
+static const MemoryRegionOps play_rt_gpio2_ops = {
+    .read = play_rt_gpio2_read,
+    .write = play_rt_gpio2_write,
+    .endianness = DEVICE_NATIVE_ENDIAN,
+    .valid.min_access_size = 4,
+    .valid.max_access_size = 4,
+};
+
 static void play_rt_common_init(MachineState *machine, hwaddr image_base)
 {
     PlayRTMachine *s = (PlayRTMachine *)machine;
@@ -1611,6 +1643,11 @@ static void play_rt_common_init(MachineState *machine, hwaddr image_base)
                           s, "play-rt.gpio1", 0x90);
     memory_region_add_subregion_overlap(get_system_memory(), 0x401b8000,
                                         &s->gpio1, 1);
+    s->gpio2_regs[0] = 1u << 20; /* Released reset button, active low. */
+    memory_region_init_io(&s->gpio2, OBJECT(machine), &play_rt_gpio2_ops,
+                          s, "play-rt.gpio2", 0x90);
+    memory_region_add_subregion_overlap(get_system_memory(), 0x401bc000,
+                                        &s->gpio2, 1);
     armv7m_load_kernel(s->armv7m.cpu, machine->kernel_filename,
                        image_base, 2 * MiB);
 }

@@ -84,13 +84,20 @@ creates `FIRMWARE`, `SAMPLES`, and `PROJECTS` in the root directory. Play+ also
 creates `PATCHES`. All three have therefore mounted and written to emulated
 media. The same check reboots each image against its populated card and
 observes at least ten CMD17 reads while preserving the root directories.
+RT stock also reads GPIO2 pin 20 before deciding whether to request a system
+reset. The previously unimplemented GPIO2 returned zero, causing repeated
+startup splashes and software resets. A register-backed GPIO2 with pin 20
+initially high models the released button. The second-boot check now runs for
+at least eight seconds and rejects a guest SYSRESETREQ on all three boards.
 
 ## Next checkpoints
 
 1. Check sustained card reads and writes through the main UI, beyond startup
    directory creation and a successful second boot.
 2. Complete the EVE command interpreter, verify display lists, and render a
-   headless frame for each board.
+   headless frame beyond the startup bitmap for each board. Setting
+   `PLAY_EVE_SNAPSHOT_MAX` above two captures later swaps (up to 32) for
+   diagnosis. Current card-backed runs still show black lists after startup.
 3. Model live control inputs and subsequent UI frames.
 4. Once the panel devices exist, use the same display and LED state as the
    graphic skin and headless screenshot path.

@@ -55,6 +55,7 @@ the card and reach CMD17. `make -C emulator fat32-smoke` generates separate
 writable MBR/FAT32 cards and verifies that all three images create
 `FIRMWARE`, `SAMPLES`, and `PROJECTS`; Play+ also creates `PATCHES`. The check
 then reboots each image against its populated card and observes sector reads.
+It also checks that none requests a software reset during the second boot.
 
 The `play-k66` skeleton maps 2 MiB flash, 64 KiB lower SRAM, 192 KiB upper
 SRAM, 32 MiB external SDRAM, and the K66 peripheral window. The RT machines
@@ -70,3 +71,5 @@ See [BOOT_MILESTONES.md](BOOT_MILESTONES.md) for the observed reset trace and
 the next stock firmware checkpoints. An interactive Play graphic skin is a
 later epic task, after the panel input, display, and LED devices exist. It can
 then render the same device state used by headless runs.
+For display diagnosis, set `PLAY_EVE_SNAPSHOT_MAX` to a value from 2 through 32
+alongside `PLAY_EVE_SNAPSHOT=<prefix>` to capture later EVE swaps.

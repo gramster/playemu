@@ -300,6 +300,11 @@ typedef struct PlayRTMachine {
     uint32_t dwt_ctrl;
     PlayRTI2CBus i2c[2];
     PlayRTADC adc[2];
+    MemoryRegion enc1;
+    uint16_t enc1_regs[0x28 / 2];
+    uint32_t enc1_position;
+    uint32_t enc1_snapshot;
+    unsigned enc1_sample_logs;
     PlayRTLPSPI lpspi3;
     MemoryRegion gpio1;
     uint32_t gpio1_regs[36];
@@ -1960,6 +1965,52 @@ static const MemoryRegionOps play_rt_adc_ops = {
     .valid.max_access_size = 4,
 };
 
+static uint64_t play_rt_enc1_read(void *opaque, hwaddr offset, unsigned size)
+{
+    PlayRTMachine *s = opaque;
+
+    if (offset == 0x0e) { /* UPOS latches the 32-bit position. */
+        s->enc1_snapshot = s->enc1_position;
+        if (s->enc1_position && s->enc1_sample_logs++ < 8) {
+            qemu_log_mask(LOG_UNIMP, "play-rt.enc1: position %d\n",
+                          (int32_t)s->enc1_position);
+        }
+        return s->enc1_snapshot >> 16;
+    }
+    if (offset == 0x10) {
+        return s->enc1_position & 0xffff;
+    }
+    if (offset == 0x12) {
+        return s->enc1_snapshot >> 16;
+    }
+    if (offset == 0x14) { /* LPOSH is the low half latched by UPOS. */
+        return s->enc1_snapshot & 0xffff;
+    }
+    return s->enc1_regs[offset >> 1];
+}
+
+static void play_rt_enc1_write(void *opaque, hwaddr offset,
+                               uint64_t value, unsigned size)
+{
+    PlayRTMachine *s = opaque;
+
+    s->enc1_regs[offset >> 1] = value;
+    if (offset == 0 && (value & 0x800)) { /* CTRL.SWIP: load initial position. */
+        s->enc1_position = ((uint32_t)s->enc1_regs[0x16 >> 1] << 16) |
+                           s->enc1_regs[0x18 >> 1];
+        s->enc1_snapshot = s->enc1_position;
+        s->enc1_regs[0] &= ~0x800;
+    }
+}
+
+static const MemoryRegionOps play_rt_enc1_ops = {
+    .read = play_rt_enc1_read,
+    .write = play_rt_enc1_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 2,
+    .valid.max_access_size = 2,
+};
+
 static void play_rt_eve_write(PlayRTLPSPI *spi, uint32_t addr, uint8_t byte)
 {
     if (addr >= 4 * MiB) {
@@ -2221,6 +2272,14 @@ static void play_rt_input_event(DeviceState *dev, QemuConsole *src,
         unsigned bus;
         uint8_t code;
 
+        if (btn->down && (btn->button == INPUT_BUTTON_WHEEL_UP ||
+                          btn->button == INPUT_BUTTON_WHEEL_DOWN)) {
+            if (play_panel_button_at(s->pointer_x, s->pointer_y) == 6) {
+                s->enc1_position += btn->button == INPUT_BUTTON_WHEEL_UP ?
+                                    4u : -4u;
+            }
+            return;
+        }
         if (btn->button != INPUT_BUTTON_LEFT) {
             return;
         }
@@ -2345,6 +2404,10 @@ static void play_rt_common_init(MachineState *machine, hwaddr image_base)
                           &s->lpspi3, "play-rt.lpspi3", 0x80);
     memory_region_add_subregion_overlap(get_system_memory(), 0x4039c000,
                                         &s->lpspi3.mr, 1);
+    memory_region_init_io(&s->enc1, OBJECT(machine), &play_rt_enc1_ops,
+                          s, "play-rt.enc1", 0x28);
+    memory_region_add_subregion_overlap(get_system_memory(), 0x403c8000,
+                                        &s->enc1, 1);
     memory_region_init_io(&s->gpio1, OBJECT(machine), &play_rt_gpio1_ops,
                           s, "play-rt.gpio1", 0x90);
     memory_region_add_subregion_overlap(get_system_memory(), 0x401b8000,

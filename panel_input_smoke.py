@@ -103,13 +103,13 @@ def check(qemu, firmware, card, machine, out_dir):
                         raise RuntimeError(f"{machine} did not poll button {channel}")
                 finally:
                     pointer(proc, x, y, False)
+            bx, by, bw, bh = ENCODER
+            x, y = scaled(bx + bw // 2), scaled(by + bh // 2)
+            axes = [{"type": "abs", "data": {"axis": axis, "value":
+                     round(value * 32767 / (extent - 1))}}
+                    for axis, value, extent in (("x", x, PANEL_W),
+                                                ("y", y, PANEL_H))]
             if machine == "play-k66":
-                bx, by, bw, bh = ENCODER
-                x, y = scaled(bx + bw // 2), scaled(by + bh // 2)
-                axes = [{"type": "abs", "data": {"axis": axis, "value":
-                         round(value * 32767 / (extent - 1))}}
-                        for axis, value, extent in (("x", x, PANEL_W),
-                                                    ("y", y, PANEL_H))]
                 for direction in ("wheel-up", "wheel-down"):
                     expected = ("play-k66.gpio-a: encoder phase 3, pins " +
                                 ("1" if direction == "wheel-up" else "2"))
@@ -128,14 +128,32 @@ def check(qemu, firmware, card, machine, out_dir):
                     else:
                         raise RuntimeError("K66 stock did not sample the encoder")
                     time.sleep(0.16)
+            else:
+                for direction, expected in (("wheel-up", "position 4"),
+                                            ("wheel-down", "position -4")):
+                    count = 1 if expected == "position 4" else 2
+                    for _ in range(count):
+                        send(proc, {"execute": "input-send-event", "arguments": {
+                            "events": axes + [
+                                {"type": "btn", "data": {"button": direction,
+                                                         "down": True}},
+                                {"type": "btn", "data": {"button": direction,
+                                                         "down": False}}]}})
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline and proc.poll() is None:
+                        if f"play-rt.enc1: {expected}" in trace.read_text(errors="replace"):
+                            break
+                        time.sleep(0.1)
+                    else:
+                        raise RuntimeError(f"{machine} did not read encoder {expected}")
             if "addr 0xd0c data 0x5fa0004" in trace.read_text(errors="replace"):
                 raise RuntimeError(f"{machine} requested a reset after panel input")
         finally:
             if proc.poll() is None:
                 proc.terminate()
             proc.wait(timeout=3)
-    print(f"Stock {machine} handled left and right pad press/release "
-          "and screen, encoder-push, and right buttons")
+    print(f"Stock {machine} polled left and right pad press/release, "
+          "screen, encoder-push, and right buttons, and both encoder directions")
 
 
 def main():

@@ -166,5 +166,9 @@ quadrature inputs. Scrolling over the encoder in the graphic panel schedules
 four 50 ms phases in either direction. The extended `panel-input-smoke`
 observes the stock image reading both directional phase sequences through
 GPIOA PDIR. This proves the electrical input path, not yet a visible UI
-change or a complete detent decode. The corresponding RT Play and Play+
-encoder pins still need to be identified from their stock images.
+change or a complete detent decode. The RT Play and Play+ stock images use
+the RT1062 ENC1 position counter at `0x403c8000`, matching Tracker CE's IMX
+encoder HAL. The emulator now exposes its 16-bit registers, snapshots the
+32-bit position on an UPOS read, and applies four counter pulses per graphic
+panel wheel step. `panel-input-smoke` observes both stock images reading
+positions `+4` and `-4` from ENC1. Visible UI effects remain to be checked.

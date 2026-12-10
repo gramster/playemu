@@ -47,6 +47,8 @@ typedef struct PlaySDController {
     unsigned no_card_commands;
     uint32_t guest_sysctl;
     uint32_t guest_wml;
+    uint32_t guest_irqstaten;
+    uint32_t guest_mix_ctrl;
     bool is_k66;
     bool clock_logged;
 } PlaySDController;
@@ -841,6 +843,10 @@ static uint64_t play_sd_read(void *opaque, hwaddr offset, unsigned size)
         value = sd->guest_sysctl;
     } else if (offset == 0x44) {
         value = sd->guest_wml;
+    } else if (offset == 0x34 && !sd->is_k66) {
+        value = sd->guest_irqstaten;
+    } else if (offset == 0x48 && !sd->is_k66) {
+        value = sd->guest_mix_ctrl;
     }
     return value;
 }
@@ -880,10 +886,22 @@ static void play_sd_write(void *opaque, hwaddr offset,
         }
     } else if (offset == 0x44) {
         sd->guest_wml = value;
+    } else if (offset == 0x34 && !sd->is_k66) {
+        sd->guest_irqstaten = value;
+    } else if (offset == 0x48 && !sd->is_k66) {
+        sd->guest_mix_ctrl = value;
+    } else if (offset == 0x0c && !sd->is_k66) {
+        /* USDHC moved DMA, block, and read flags to MIX_CTRL at 0x48. */
+        translated = (value & ~0xffffu) | (sd->guest_mix_ctrl & 0x3fu);
     }
     memory_region_dispatch_write(mr, offset, translated,
                                  size_memop(size) | MO_LE,
                                  MEMTXATTRS_UNSPECIFIED);
+    if (!sd->is_k66 && offset == 0x2c && (value & 0x01000000u)) {
+        /* Stock configures IRQSTATEN before reset; QEMU's SDHCI reset clears it. */
+        memory_region_dispatch_write(mr, 0x34, sd->guest_irqstaten,
+                                     MO_32 | MO_LE, MEMTXATTRS_UNSPECIFIED);
+    }
 }
 
 static const MemoryRegionOps play_sd_ops = {

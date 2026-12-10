@@ -33,4 +33,4 @@ card-smoke: fixtures
 
 fat32-smoke: fixtures
 	@test -x $(QEMU_BINARY) || { echo 'Build QEMU first: make -C emulator build' >&2; exit 1; }
-	@$(PYTHON) fat32_smoke.py --qemu $(QEMU_BINARY) --firmware $(FIRMWARE)/play-k66.bin --out-dir .build/card
+	@$(PYTHON) fat32_smoke.py --qemu $(QEMU_BINARY) --firmware-dir $(FIRMWARE) --out-dir .build/card

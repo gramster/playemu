@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify stock K66 mounts a FAT32 card and creates its root folders."""
+"""Verify all three stock Play firmwares mount and populate a FAT32 card."""
 
 import argparse
 import subprocess
@@ -10,6 +10,7 @@ from make_test_sd import FAT_COUNT, PARTITION_START, RESERVED, SECTOR, create, f
 
 
 EXPECTED = {b"FIRMWARE   ", b"SAMPLES    ", b"PROJECTS   "}
+MACHINES = ("play-k66", "play-rt", "play-plus")
 
 
 def root_names(image: Path) -> set[bytes]:
@@ -28,35 +29,38 @@ def root_names(image: Path) -> set[bytes]:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qemu", type=Path, required=True)
-    parser.add_argument("--firmware", type=Path, required=True)
+    parser.add_argument("--firmware-dir", type=Path, required=True)
     parser.add_argument("--out-dir", type=Path, required=True)
     args = parser.parse_args()
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    image = args.out_dir / "k66-stock-fat32.img"
-    create(image)
-    cmd = [str(args.qemu), "-M", "play-k66", "-nographic", "-monitor", "none",
-           "-serial", "none", "-kernel", str(args.firmware), "-drive",
-           f"if=sd,format=raw,file={image}"]
-    with (args.out_dir / "k66-stock-fat32.log").open("w") as log:
-        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=log)
-        try:
-            deadline = time.monotonic() + 45
-            while time.monotonic() < deadline and proc.poll() is None:
-                if EXPECTED <= root_names(image):
-                    break
-                time.sleep(0.2)
-        finally:
-            if proc.poll() is None:
-                proc.terminate()
+    for machine in MACHINES:
+        image = args.out_dir / f"{machine}-stock-fat32.img"
+        create(image)
+        expected = EXPECTED | ({b"PATCHES    "} if machine == "play-plus" else set())
+        cmd = [str(args.qemu), "-M", machine, "-nographic", "-monitor", "none",
+               "-serial", "none", "-kernel", str(args.firmware_dir / f"{machine}.bin"),
+               "-drive", f"if=sd,format=raw,file={image}"]
+        with (args.out_dir / f"{machine}-stock-fat32.log").open("w") as log:
+            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=log)
             try:
-                proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
-    names = root_names(image)
-    if not EXPECTED <= names:
-        raise RuntimeError(f"stock K66 did not create FAT32 folders: {names}")
-    print("Stock K66 mounted FAT32 and created FIRMWARE, SAMPLES, PROJECTS")
+                deadline = time.monotonic() + 45
+                while time.monotonic() < deadline and proc.poll() is None:
+                    if expected <= root_names(image):
+                        break
+                    time.sleep(0.2)
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+        names = root_names(image)
+        if not expected <= names:
+            raise RuntimeError(f"stock {machine} did not create FAT32 folders: {names}")
+        print(f"Stock {machine} mounted FAT32 and created: "
+              + ", ".join(sorted(name.decode().strip() for name in expected)))
 
 
 if __name__ == "__main__":

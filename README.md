@@ -50,10 +50,10 @@ and 8 KiB RAM_DL snapshot for further renderer work.
 `make -C emulator card-smoke` attaches a generated blank 64 MiB card to each
 profile and checks stock SD commands. The QEMU card-backed controller is
 selected with `-drive if=sd,format=raw,file=<image>`; without a drive, the
-fast no-card placeholder remains in use. K66 reaches CMD17, while RT Play
-and Play+ reach CMD0 and CMD7. `make -C emulator fat32-smoke` generates a
-writable MBR/FAT32 card and verifies that stock K66 mounts it and creates
-`FIRMWARE`, `SAMPLES`, and `PROJECTS`. The RT boards have not mounted a card.
+fast no-card placeholder remains in use. All three stock images initialize
+the card and reach CMD17. `make -C emulator fat32-smoke` generates separate
+writable MBR/FAT32 cards and verifies that all three images create
+`FIRMWARE`, `SAMPLES`, and `PROJECTS`; Play+ also creates `PATCHES`.
 
 The `play-k66` skeleton maps 2 MiB flash, 64 KiB lower SRAM, 192 KiB upper
 SRAM, 32 MiB external SDRAM, and the K66 peripheral window. The RT machines

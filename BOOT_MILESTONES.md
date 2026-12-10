@@ -69,20 +69,25 @@ retains its verified no-card register path and selects QEMU's card-backed
 controller when `-drive if=sd` is supplied. Its adapter supplies the NXP
 clock-stable status, maps the clock enable, and connects K66 IRQ81 or RT
 USDHC1 IRQ110. `make -C emulator card-smoke` gives each board a blank 64 MiB
-card: K66 sends CMD0, CMD8, CMD55/ACMD41, CMD2, CMD3, CMD9, CMD7,
-CMD55/ACMD51, CMD6, CMD16, and CMD17; RT Play and Play+ send CMD0 and CMD7.
+card: all three send CMD0, CMD8, CMD55/ACMD41, CMD2, CMD3, CMD9, CMD7,
+CMD55/ACMD51, CMD6, CMD16, and CMD17.
 The adapter returns a nonzero PIO watermark where QEMU's eSDHC model reports
 zero; Tracker CE's K66 SD driver uses that register to decide how many words
-to read from the data port. `make -C emulator fat32-smoke` then gives
-K66 a fresh, writable 64 MiB MBR/FAT32 image and verifies that stock firmware
-creates `FIRMWARE`, `SAMPLES`, and `PROJECTS` in the root directory. K66 has
-therefore mounted and written to emulated media. The RT boards still need
-card-backed initialization and mount checks.
+to read from the data port. On RT, stock writes IRQSTATEN before a controller
+reset, but QEMU clears it during reset. Retaining the guest setting lets CMD0
+complete. RT USDHC also uses MIX_CTRL at offset `0x48` for DMA, block, and read
+flags, whereas QEMU's generic SDHCI model expects those flags in XFERTYP at
+`0x0c`; the adapter translates the low six bits. Both RT images now complete
+ADMA transfers and issue CMD17 and CMD24. `make -C emulator fat32-smoke` gives
+each stock image a fresh, writable 64 MiB MBR/FAT32 card and verifies that it
+creates `FIRMWARE`, `SAMPLES`, and `PROJECTS` in the root directory. Play+ also
+creates `PATCHES`. All three have therefore mounted and written to emulated
+media.
 
 ## Next checkpoints
 
-1. Complete card-backed SD initialization and FAT32 mount on RT Play and Play+;
-   check sustained K66 reads and writes beyond folder creation.
+1. Check sustained card reads and writes, including rebooting against the
+   directories each stock image created.
 2. Complete the EVE command interpreter, verify display lists, and render a
    headless frame for each board.
 3. Model live control inputs and subsequent UI frames.

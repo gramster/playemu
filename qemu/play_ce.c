@@ -29,6 +29,10 @@ typedef struct PlayK66Machine {
     MemoryRegion osc;
     MemoryRegion smc;
     MemoryRegion ftfe;
+    MemoryRegion i2c0;
+    uint8_t i2c_regs[12];
+    uint8_t i2c_status;
+    unsigned i2c_tx_count;
     uint8_t mcg_regs[8];
     uint8_t osc_regs[4];
     uint8_t smc_regs[4];
@@ -216,6 +220,50 @@ static const MemoryRegionOps play_k66_ftfe_ops = {
     .valid.max_access_size = 1,
 };
 
+static uint64_t play_k66_i2c_read(void *opaque, hwaddr offset,
+                                  unsigned size)
+{
+    PlayK66Machine *s = opaque;
+
+    if (offset == 3) { /* S: transfer complete and interrupt flag. */
+        return s->i2c_status;
+    }
+    return s->i2c_regs[offset];
+}
+
+static void play_k66_i2c_write(void *opaque, hwaddr offset,
+                               uint64_t value, unsigned size)
+{
+    PlayK66Machine *s = opaque;
+
+    if (offset == 3) { /* W1C IICIF and ARBL. */
+        s->i2c_status &= ~(value & 0x12);
+    } else {
+        s->i2c_regs[offset] = value;
+        if (offset == 2) {
+            s->i2c_status = (s->i2c_status & ~0x20) |
+                            ((value & 0x20) ? 0x20 : 0);
+            if (value & 0x80) {
+                qemu_log_mask(LOG_UNIMP, "play-k66.i2c0: enabled\n");
+            }
+        } else if (offset == 4) {
+            s->i2c_status |= 0x82; /* TCF, IICIF; slave ACK. */
+            if (s->i2c_tx_count++ < 32) {
+                qemu_log_mask(LOG_UNIMP, "play-k66.i2c0: D <- 0x%02x\n",
+                              (unsigned)value & 0xff);
+            }
+        }
+    }
+}
+
+static const MemoryRegionOps play_k66_i2c_ops = {
+    .read = play_k66_i2c_read,
+    .write = play_k66_i2c_write,
+    .endianness = DEVICE_NATIVE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 1,
+};
+
 static void play_k66_init(MachineState *machine)
 {
     PlayK66Machine *s = PLAY_K66_MACHINE(machine);
@@ -259,6 +307,10 @@ static void play_k66_init(MachineState *machine)
                           s, "play-k66.ftfe", 1);
     memory_region_add_subregion_overlap(get_system_memory(), 0x40020000,
                                         &s->ftfe, 1);
+    memory_region_init_io(&s->i2c0, OBJECT(machine), &play_k66_i2c_ops,
+                          s, "play-k66.i2c0", 12);
+    memory_region_add_subregion_overlap(get_system_memory(), 0x40066000,
+                                        &s->i2c0, 1);
     armv7m_load_kernel(s->armv7m.cpu, machine->kernel_filename, 0, 2 * MiB);
 }
 

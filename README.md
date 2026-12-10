@@ -29,8 +29,8 @@ copy is local to this repo and does not alter Delugemu.
 `fixtures` checks the exact SHA-256 of each user-provided stock PPF, splits the
 original Play's two Intel HEX streams, and emits flat local binaries plus a
 manifest into `.build/firmware/`. Firmware bytes are never tracked. `smoke`
-checks all three stock reset paths: K66 reaches I2C0 initialization after
-MCG/SMC and flash-controller setup; RT Play and Play+ initialize their codec
+checks all three stock reset paths: K66 reaches I2C0 initialization and a DMA
+descriptor setup after MCG/SMC and flash-controller setup; RT Play and Play+ initialize their codec
 and keypad buses, read FT81x ID `0x7c`, and submit a first display swap. The
 screen pixels are not rendered yet, and SD transactions remain minimal.
 

@@ -18,9 +18,12 @@ validates it from locally supplied update files.
 The `play-k66` QEMU machine executes the stock reset vector. The first
 deterministic trace includes writes of `0xc520` and `0xd928` to WDOG unlock at
 `0x4005200e`. Its MCG, SMC, oscillator, and FTFE ready bits are now modeled
-enough for the stock image to reach I2C0 status at `0x40066003`.
-`make -C emulator smoke` checks the watchdog and I2C0 markers. The attached
-I2C devices are not yet modeled.
+enough for the stock image to configure I2C0. A byte-register model supplies
+the transfer and interrupt flags, and the image proceeds past its I2C0 status
+poll to configure a DMA transfer into a DSPI register at `0x4002f022`.
+`make -C emulator smoke` checks the watchdog, I2C0 enable, and DMA descriptor
+markers. K66 remains waiting for DMA completion; attached I2C devices and the
+DSPI transfer are not yet modeled.
 
 The `play-rt` and `play-plus` QEMU machines execute their own stock reset
 vectors and watchdog unlocks. Play+ copies a nonempty section into ITCM at
@@ -37,8 +40,8 @@ screen pixels, input behavior, SD contents, audio, or device timing.
 
 ## Next checkpoints
 
-1. Model K66 I2C0 and attached devices, then drive the image to display
-   initialization and its first EVE swap.
+1. Model the K66 DMA/DSPI completion path and attached I2C devices, then drive
+   the image to display initialization and its first EVE swap.
 2. Verify RT/Play+ EVE display lists and render a headless frame for each.
 3. Model SD transactions, live control inputs, and subsequent UI frames.
 4. Once the panel devices exist, use the same display and LED state as the

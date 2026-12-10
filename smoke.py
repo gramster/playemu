@@ -23,7 +23,8 @@ def main():
         deadline = time.monotonic() + 5
         markers = {
             "play-k66": ("offset 0x05200e, value 0xc520",
-                         "offset 0x05200e, value 0xd928", "offset 0x066003"),
+                         "offset 0x05200e, value 0xd928", "play-k66.i2c0: enabled",
+                         "offset 0x009030, value 0x4002f022"),
             "play-rt": ("offset 0x00bc004, value 0x0000c520",
                         "offset 0x00bc004, value 0x0000d928",
                         "REG_ID -> 0x7c", "display swap 1"),

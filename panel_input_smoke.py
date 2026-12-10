@@ -112,8 +112,7 @@ def check(qemu, firmware, card, machine, out_dir):
                                                 ("y", y, PANEL_H))]
             if machine == "play-k66":
                 for direction in ("wheel-up", "wheel-down"):
-                    expected = ("play-k66.gpio-a: encoder phase 3, pins " +
-                                ("1" if direction == "wheel-up" else "2"))
+                    expected = "play-k66.gpio-a: encoder pins "
                     previous = trace.read_text(errors="replace").count(expected)
                     send(proc, {"execute": "input-send-event", "arguments": {
                         "events": axes + [
@@ -123,7 +122,8 @@ def check(qemu, firmware, card, machine, out_dir):
                                                      "down": False}}]}})
                     deadline = time.monotonic() + 5
                     while time.monotonic() < deadline and proc.poll() is None:
-                        if trace.read_text(errors="replace").count(expected) > previous:
+                        phases = 7 if direction == "wheel-up" else 3
+                        if trace.read_text(errors="replace").count(expected) >= previous + phases:
                             break
                         time.sleep(0.1)
                     else:

@@ -117,8 +117,13 @@ the display. K66's DMA1 audio interrupt is covered by `smoke`.
 The panel accepts `--audio` to play the stock 44.1 kHz stereo stream through
 macOS CoreAudio, or `--record-wav <path>` to save it through QEMU's WAV backend.
 `make -C emulator audio-output-smoke` checks a valid WAV stream from each
-board. The empty test cards contain no samples, so those recordings are silent;
-sample playback still needs an end-to-end check.
+board. The empty test cards contain no samples, so those recordings are silent.
+`make -C emulator sample-import-smoke` copies each populated test card, adds
+a one-second WAV, imports it through the stock menu, and verifies that the
+imported PCM payload matches on K66 Play, RT Play, and Play+.
+`make -C emulator sample-playback-smoke` then places a stock step trigger,
+presses Play, and verifies matching 440 Hz output from all three QEMU WAV
+recordings.
 
 The `play-k66` skeleton maps 2 MiB flash, 64 KiB lower SRAM, 192 KiB upper
 SRAM, 32 MiB external SDRAM, and the K66 peripheral window. The RT machines

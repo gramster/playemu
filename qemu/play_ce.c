@@ -79,8 +79,10 @@ static const struct {
 static const uint8_t play_button_mux_code[12] = {
     2, 3, 4, 5, 11, 6, 12, 7, 8, 9, 10, 13,
 };
-static const uint8_t play_encoder_cw[5] = {3, 2, 0, 1, 3};
-static const uint8_t play_encoder_ccw[5] = {3, 1, 0, 2, 3};
+/* Stock K66 compares PTA12's four-sample history against 0x9 and PTA13's
+ * against 0x3/0xc. These are the two Gray-code directions from pulled-up 11. */
+static const uint8_t play_encoder_cw[5] = {3, 1, 0, 2, 3};
+static const uint8_t play_encoder_ccw[5] = {3, 2, 0, 1, 3};
 static const uint16_t play_knob_a[4] = {0, 0x800, 0xfff, 0x800};
 static const uint16_t play_knob_b[4] = {0x800, 0xfff, 0x800, 0};
 static const uint16_t play_knob_x[5] = {839, 1049, 1259, 1470, 1680};
@@ -230,9 +232,10 @@ typedef struct PlayK66Machine {
     unsigned button_sample_logs;
     QEMUTimer *encoder_timer;
     int encoder_steps;
-    int encoder_direction;
-    unsigned encoder_phase;
-    unsigned encoder_sampled_phase;
+    unsigned encoder_pin_bits;
+    unsigned encoder_sampled_bits;
+    uint8_t encoder_hist_a;
+    uint8_t encoder_hist_b;
     uint8_t knob_phase[15];
     int last_knob;
     unsigned knob_sample_logs;
@@ -1305,19 +1308,13 @@ static uint64_t play_k66_gpio_a_read(void *opaque, hwaddr offset,
     } else if (reg == 0x10) { /* PDIR: muxed button is active low on PTA29. */
         value = s->gpio_a_pdor & s->gpio_a_pddr;
         /* Moth's tested K66 main encoder uses PTA12/PTA13 with pull-ups. */
-        value |= 3u << 12;
-        if (s->encoder_phase) {
-            const uint8_t *sequence = s->encoder_direction > 0 ?
-                                      play_encoder_cw : play_encoder_ccw;
-            unsigned bits = sequence[s->encoder_phase];
-            value = (value & ~(3u << 12)) | (bits << 12);
-            if (s->encoder_sampled_phase != s->encoder_phase) {
-                s->encoder_sampled_phase = s->encoder_phase;
-                qemu_log_mask(LOG_UNIMP,
-                              "play-k66.gpio-a: encoder phase %u, pins %u, lr 0x%08x\n",
-                              s->encoder_phase, bits,
-                              current_cpu ? ARM_CPU(current_cpu)->env.regs[14] : 0);
-            }
+        value |= s->encoder_pin_bits << 12;
+        if (s->encoder_sampled_bits != s->encoder_pin_bits) {
+            s->encoder_sampled_bits = s->encoder_pin_bits;
+            qemu_log_mask(LOG_UNIMP,
+                          "play-k66.gpio-a: encoder pins %u, lr 0x%08x\n",
+                          s->encoder_pin_bits,
+                          current_cpu ? ARM_CPU(current_cpu)->env.regs[14] : 0);
         }
         if (!s->held_button ||
             ((s->gpio_a_pdor >> 25) & 15) !=
@@ -1419,27 +1416,29 @@ static void play_k66_encoder_tick(void *opaque)
     const uint8_t *sequence;
     unsigned old_bits, new_bits;
     unsigned changed;
+    unsigned phase;
+    uint16_t history;
 
-    sequence = s->encoder_direction > 0 ?
-               play_encoder_cw : play_encoder_ccw;
-    old_bits = s->encoder_phase ? sequence[s->encoder_phase] : 3;
-    if (s->encoder_phase == 4) {
-        s->encoder_phase = 0;
-        s->encoder_sampled_phase = 0;
+    if (!s->encoder_steps) {
+        return;
     }
-    if (!s->encoder_phase) {
-        if (!s->encoder_steps) {
-            return;
-        }
-        s->encoder_direction = s->encoder_steps > 0 ? 1 : -1;
-        s->encoder_steps -= s->encoder_direction;
-        s->encoder_phase = 1;
-    } else {
-        s->encoder_phase++;
+    /* A wheel event requests one decoded stock step. The first positive
+     * step needs seven edges before the four-bit history reaches 0x0c09;
+     * subsequent steps need four. Keep the pin state between events. */
+    sequence = s->encoder_steps > 0 ? play_encoder_ccw : play_encoder_cw;
+    old_bits = s->encoder_pin_bits;
+    for (phase = 0; phase < 4 && sequence[phase] != old_bits; phase++) {
     }
-    sequence = s->encoder_direction > 0 ?
-               play_encoder_cw : play_encoder_ccw;
-    new_bits = sequence[s->encoder_phase];
+    g_assert(phase < 4);
+    new_bits = sequence[phase + 1];
+    s->encoder_pin_bits = new_bits;
+    s->encoder_hist_a = ((s->encoder_hist_a << 1) | (new_bits & 1)) & 15;
+    s->encoder_hist_b = ((s->encoder_hist_b << 1) | (new_bits >> 1)) & 15;
+    history = s->encoder_hist_a | (s->encoder_hist_b << 8);
+    if ((s->encoder_steps > 0 && history == 0x0c09) ||
+        (s->encoder_steps < 0 && history == 0x0309)) {
+        s->encoder_steps += s->encoder_steps > 0 ? -1 : 1;
+    }
     changed = old_bits ^ new_bits;
     for (unsigned bit = 0; bit < 2; bit++) {
         unsigned pin = 12 + bit;
@@ -1851,6 +1850,8 @@ static void play_k66_init(MachineState *machine)
                                   play_k66_audio_tick, s);
     s->encoder_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL,
                                     play_k66_encoder_tick, s);
+    s->encoder_pin_bits = 3;
+    s->encoder_sampled_bits = 3;
     s->gpio_d_pdor = 1u << 15; /* EVE CS# deasserted at reset. */
     s->eve_mem = g_malloc0(4 * MiB);
     s->eve_mem[0x302000] = 0x7c; /* FT81x REG_ID. */

@@ -116,9 +116,8 @@ ui-smoke` checks that all three main-screen lists include handles 8, 11, and
 
 ## Next checkpoints
 
-1. Complete K66 encoder navigation and import a WAV through its stock menu.
-   On RT Play and Play+, place a sample trigger and confirm nonzero PCM from
-   the imported file through the audio backend.
+1. Test more stock workflows: project save/reload, multi-sample sequencing,
+   MIDI and USB, and sustained playback beyond a short tone.
 2. Complete the EVE command interpreter and renderer for every graphic layer
    of the main screen on each board. Setting
    `PLAY_EVE_SNAPSHOT_MAX` above two captures later swaps (up to 32) for
@@ -164,15 +163,16 @@ still need coverage.
 
 The K66 model now supplies the main rotary encoder's pulled-up PTA12/PTA13
 quadrature inputs. Scrolling over the encoder in the graphic panel schedules
-four 50 ms phases in either direction. The extended `panel-input-smoke`
-observes the stock image reading both directional phase sequences through
-GPIOA PDIR. Stock disassembly at `0x7430` registers a change callback on
+50 ms Gray-code phases until the stock decoder accepts one step. The extended
+`panel-input-smoke` observes the stock image reading both directional pin
+sequences through GPIOA PDIR. Stock disassembly at `0x7430` registers a change callback on
 both encoder pins; `0x74ac` compares the sampled history with `0x0309` and
 `0x0c09`, matching Moth's decoder. The Port A model now preserves PCR12/13,
 latches ISFR on both edges, and raises IRQ59. A trace shows the interrupt
-callback reading GPIOA with return address `0x74c5`. This proves the stock
-decoder is invoked, though an idle-screen turn still has no repeatably
-visible UI effect. The RT Play and Play+ stock images use
+callback reading GPIOA with return address `0x74c5`. The first positive step
+needs seven edges to reach the stock `0x0c09` history match; subsequent steps
+need four. The stock menu now visibly moves its highlight from `File` to
+`Samples` on one wheel-up event. The RT Play and Play+ stock images use
 the RT1062 ENC1 position counter at `0x403c8000`, matching Tracker CE's IMX
 encoder HAL. The emulator now exposes its 16-bit registers, snapshots the
 32-bit position on an UPOS read, and applies four counter pulses per graphic
@@ -223,20 +223,24 @@ ITCM), followed by display swap 2. K66 already takes its DMA1 audio IRQ.
 Both K66 and RT DMA streams now feed QEMU's optional audio backend as signed
 16-bit stereo at 44.1 kHz. `audio-output-smoke` checks valid WAV output from
 all three boards; its empty FAT32 cards yield silence. An exit notifier closes
-the audio voice so QEMU writes the WAV length fields on shutdown. Triggering
-an imported sample and confirming nonzero PCM output remains.
-Further Play+ and RT Play runs with a 44.1 kHz mono WAV in `/SAMPLES` reached
-the stock browser, created `/workspace/SAMPLES/000 TONE.WAV`, and returned to
-the browser. The imported PCM payload matches the original on both boards;
-the stock importer changes the RIFF length field by eight bytes. A Play+
+the audio voice so QEMU writes the WAV length fields on shutdown.
+`make -C emulator sample-import-smoke` now checks all three stock images with
+a 44.1 kHz mono WAV in `/SAMPLES`. Each image reaches the stock browser,
+creates `/workspace/SAMPLES/000 TONE.WAV`, and copies all 88,200 PCM bytes
+exactly. The stock importer changes the RIFF length field by eight bytes. A Play+
 trace around this operation recorded 205 CMD17 reads and 202 CMD24 writes
 without an SDHCI error. The earlier observation of a full `Loading samples`
 bar after 60 seconds did not reproduce with the corrected input sequence.
-This verifies sustained card writes and file import on both RT boards; actual
-sample playback and nonzero audio output still need a sequencer trigger.
-The same physical input sequence did not reach `Samples` on K66: its encoder
-wheel left the stock UI in the File submenu. K66 menu navigation remains an
-input-model checkpoint before testing its sample import.
+This verifies sustained card writes and file import on all three boards.
+`make -C emulator sample-playback-smoke` reboots each imported card, presses
+the first step pad and the stock Play button, and records the audio backend.
+Each stock image produces 88,160 nonzero stereo frames; the first 44,100
+active frames contain 440 positive zero crossings, matching the one-second
+440 Hz fixture. The first-second PCM SHA-256 is identical on all three:
+`44c9c94ee3b3075c200605a8f27ce82bc942dea058ef9e2a4a76999a41e254c8`.
+This is end-to-end sample playback through the stock UI, SD stack, sequencer,
+audio callback, DMA model, and QEMU WAV backend on K66 Play, RT Play, and
+Play+; it does not establish timing fidelity or cover all stock features.
 The audio clock also changes which startup swap first contains the main UI;
 the UI checks now identify that screen from its display list rather than a
 fixed swap number.

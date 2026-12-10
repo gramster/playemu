@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Schematic live panel for the three stock Play QEMU machines."""
+"""Unbranded live Play faceplate for the three stock QEMU machines."""
 
 from __future__ import annotations
 
@@ -8,88 +8,45 @@ import json
 import os
 import subprocess
 import threading
+import zlib
+from functools import lru_cache
 from pathlib import Path
 
 from eve_frame import HEIGHT, WIDTH, load_snapshot, render
+from skin.layout import (PAD_H, PAD_W, PAD_X, PAD_Y, PANEL_H, PANEL_W,
+                         SCREEN_X, SCREEN_Y, hit_pad, scaled)
 
 
-PANEL_W = 1250
-PANEL_H = 600
-SCREEN_X = 20
-SCREEN_Y = 20
-PAD_X = 380
-PAD_Y = 20
-PAD_PITCH = 34
-PAD_SIZE = 32
 MACHINES = ("play-k66", "play-rt", "play-plus")
+FACEPLATE = Path(__file__).resolve().parent / "skin" / "faceplate.rgb.zlib"
 
 
-def hit_pad(x: int, y: int) -> int | None:
-    dx = x - PAD_X
-    dy = y - PAD_Y
-    if (dx < 0 or dy < 0 or dx >= 20 * PAD_PITCH or dy >= 8 * PAD_PITCH
-            or dx % PAD_PITCH >= PAD_SIZE or dy % PAD_PITCH >= PAD_SIZE):
-        return None
-    return (dy // PAD_PITCH) * 20 + dx // PAD_PITCH
+@lru_cache(maxsize=1)
+def base_pixels() -> bytes:
+    data = FACEPLATE.read_bytes()
+    if data[:16] != b"PSKIN001" + PANEL_W.to_bytes(4, "little") + PANEL_H.to_bytes(4, "little"):
+        raise ValueError(f"invalid faceplate: {FACEPLATE}")
+    pixels = zlib.decompress(data[16:])
+    if len(pixels) != PANEL_W * PANEL_H * 3:
+        raise ValueError(f"invalid faceplate pixels: {FACEPLATE}")
+    return pixels
 
 
 def compose(screen: bytes, pressed_pad: int | None = None) -> bytes:
     if len(screen) != WIDTH * HEIGHT * 3:
         raise ValueError("expected a 320x240 RGB screen")
-    pixels = bytearray(bytes((21, 24, 29)) * (PANEL_W * PANEL_H))
-
-    def fill(x0: int, y0: int, x1: int, y1: int,
-             color: tuple[int, int, int]) -> None:
-        x0, y0 = max(0, x0), max(0, y0)
-        x1, y1 = min(PANEL_W, x1), min(PANEL_H, y1)
-        row = bytes(color) * (x1 - x0)
-        for y in range(y0, y1):
-            start = (y * PANEL_W + x0) * 3
-            pixels[start:start + len(row)] = row
-
-    def disc(cx: int, cy: int, radius: int,
-             color: tuple[int, int, int]) -> None:
-        for y in range(max(0, cy - radius), min(PANEL_H, cy + radius + 1)):
-            span = int((radius * radius - (y - cy) ** 2) ** 0.5)
-            fill(cx - span, y, cx + span + 1, y + 1, color)
-
-    fill(8, 8, 352, 272, (48, 53, 61))
-    fill(SCREEN_X - 2, SCREEN_Y - 2, SCREEN_X + WIDTH + 2,
-         SCREEN_Y + HEIGHT + 2, (4, 6, 9))
+    pixels = bytearray(base_pixels())
     for y in range(HEIGHT):
         dst = ((SCREEN_Y + y) * PANEL_W + SCREEN_X) * 3
         src = y * WIDTH * 3
         pixels[dst:dst + WIDTH * 3] = screen[src:src + WIDTH * 3]
-
-    for row in range(8):
-        for col in range(20):
-            pad = row * 20 + col
-            x = PAD_X + col * PAD_PITCH
-            y = PAD_Y + row * PAD_PITCH
-            color = ((244, 145, 67) if pad == pressed_pad else
-                     (58, 64, 73) if col < 16 else (72, 76, 83))
-            fill(x, y, x + PAD_SIZE, y + PAD_SIZE, color)
-            fill(x + 3, y + 3, x + PAD_SIZE - 3, y + PAD_SIZE - 3,
-                 tuple(max(0, channel - 10) for channel in color))
-
-    for key in range(5):
-        x = 24 + key * 65
-        fill(x, 288, x + 55, 320, (66, 72, 81))
-        fill(x + 3, 291, x + 52, 317, (42, 47, 56))
-    for key in range(6):
-        x = 1092 + (key % 2) * 70
-        y = 28 + (key // 2) * 82
-        fill(x, y, x + 56, y + 56, (67, 72, 80))
-        fill(x + 4, y + 4, x + 52, y + 52, (43, 48, 56))
-    for knob in range(15):
-        cx = 425 + (knob % 5) * 130
-        cy = 365 + (knob // 5) * 78
-        disc(cx, cy, 25, (78, 82, 89))
-        disc(cx, cy, 20, (42, 45, 52))
-        fill(cx - 2, cy - 18, cx + 2, cy - 5, (176, 181, 187))
-    disc(177, 413, 48, (80, 86, 94))
-    disc(177, 413, 40, (43, 48, 56))
-    fill(174, 378, 180, 393, (178, 184, 189))
+    if pressed_pad is not None:
+        row, col = divmod(pressed_pad, 20)
+        x, y = scaled(PAD_X[col]), scaled(PAD_Y[row])
+        w, h = scaled(PAD_W), scaled(PAD_H)
+        for py in range(y + 3, y + h - 3):
+            dst = (py * PANEL_W + x + 3) * 3
+            pixels[dst:dst + (w - 6) * 3] = bytes((232, 150, 108)) * (w - 6)
     return bytes(pixels)
 
 
@@ -117,16 +74,17 @@ class Panel:
         self.qmp_errors: list[str] = []
         self.closed = False
         self.root = tk.Tk()
-        self.root.title(f"Polyend Play stock firmware — {args.machine}")
-        self.canvas = tk.Canvas(self.root, width=PANEL_W, height=PANEL_H,
+        self.view_divisor = (1 if args.full_size or
+                             (self.root.winfo_screenwidth() >= PANEL_W + 30 and
+                              self.root.winfo_screenheight() >= PANEL_H + 70)
+                             else 2)
+        self.root.title(f"Play CE stock firmware — {args.machine}")
+        self.canvas = tk.Canvas(self.root, width=PANEL_W // self.view_divisor,
+                                height=PANEL_H // self.view_divisor,
                                 highlightthickness=0)
         self.canvas.pack()
         self.image = None
         self.image_item = self.canvas.create_image(0, 0, anchor="nw")
-        self.canvas.create_text(20, 336, anchor="nw", fill="#d2d6dc",
-                                text="Play panel · click pads · number keys 1–0")
-        self.canvas.create_text(20, 353, anchor="nw", fill="#89919c",
-                                text="Screen keys, knobs, and LEDs are pending")
         self.canvas.bind("<ButtonPress-1>", self.mouse_down)
         self.canvas.bind("<ButtonRelease-1>", self.mouse_up)
         self.root.bind("<KeyPress>", self.key_down)
@@ -176,12 +134,14 @@ class Panel:
         self.input_events(events)
 
     def mouse_down(self, event) -> None:
-        self.pressed_pad = hit_pad(event.x, event.y)
-        self.pointer(event.x, event.y, True)
+        x, y = event.x * self.view_divisor, event.y * self.view_divisor
+        self.pressed_pad = hit_pad(x, y)
+        self.pointer(x, y, True)
         self.redraw()
 
     def mouse_up(self, event) -> None:
-        self.pointer(event.x, event.y, False)
+        self.pointer(event.x * self.view_divisor,
+                     event.y * self.view_divisor, False)
         self.pressed_pad = None
         self.redraw()
 
@@ -203,7 +163,9 @@ class Panel:
 
     def redraw(self) -> None:
         write_ppm(self.ppm, compose(self.screen, self.pressed_pad))
-        self.image = self.tk.PhotoImage(file=str(self.ppm))
+        full_image = self.tk.PhotoImage(file=str(self.ppm))
+        self.image = (full_image if self.view_divisor == 1 else
+                      full_image.subsample(self.view_divisor))
         self.canvas.itemconfigure(self.image_item, image=self.image)
 
     def poll(self) -> None:
@@ -245,6 +207,8 @@ def main() -> None:
     parser.add_argument("--firmware", type=Path)
     parser.add_argument("--card", type=Path)
     parser.add_argument("--out-dir", type=Path, default=Path(".build/panel"))
+    parser.add_argument("--full-size", action="store_true",
+                        help="show the native 1536x1128 skin even on a small desktop")
     parser.add_argument("--preview", type=Path,
                         help="render a saved EVE snapshot to a panel PPM and exit")
     args = parser.parse_args()

@@ -9,10 +9,10 @@ import time
 from pathlib import Path
 
 from eve_frame import RAM_DL_BYTES, RAM_G_BYTES
+from skin.layout import (PAD_H, PAD_W, PAD_X, PAD_Y, PANEL_H, PANEL_W,
+                         SCREEN_H, SCREEN_W, hit_pad, scaled)
 
 
-PANEL_W = 1250
-PANEL_H = 600
 SNAPSHOT_SIZE = 12 + RAM_G_BYTES + RAM_DL_BYTES
 
 
@@ -72,8 +72,11 @@ def check(qemu, firmware, card, machine, out_dir):
             # Pad 0 is left TCA scancode 8; pad 159 is right scancode 19.
             sources = (("play-k66.i2c0", "play-k66.i2c2") if machine == "play-k66"
                        else ("play-rt.lpi2c1", "play-rt.lpi2c2"))
-            for x, y, source, codes in ((396, 36, sources[0], ("88", "08")),
-                                         (1042, 274, sources[1], ("93", "13"))):
+            for x, y, source, codes in (
+                (scaled(PAD_X[0] + PAD_W // 2), scaled(PAD_Y[0] + PAD_H // 2),
+                 sources[0], ("88", "08")),
+                (scaled(PAD_X[-1] + PAD_W // 2), scaled(PAD_Y[-1] + PAD_H // 2),
+                 sources[1], ("93", "13"))):
                 click(proc, trace, source, codes, x, y)
         finally:
             if proc.poll() is None:
@@ -90,6 +93,13 @@ def main():
     parser.add_argument("--out-dir", type=Path, required=True)
     args = parser.parse_args()
     args.out_dir.mkdir(parents=True, exist_ok=True)
+    if (SCREEN_W, SCREEN_H) != (320, 240):
+        raise RuntimeError("skin display must be a native EVE pixel multiple")
+    for row, py in enumerate(PAD_Y):
+        for col, px in enumerate(PAD_X):
+            if hit_pad(scaled(px + PAD_W // 2),
+                       scaled(py + PAD_H // 2)) != row * 20 + col:
+                raise RuntimeError(f"skin pad {row * 20 + col} misses its hit area")
     for machine in ("play-k66", "play-rt", "play-plus"):
         check(args.qemu, args.firmware_dir / f"{machine}.bin",
               args.card_dir / f"{machine}-stock-fat32.img", machine,

@@ -137,10 +137,13 @@ KEY_EVENT_A over I2C0. RT's GPIO2.30 raises IRQ83 for the equivalent LPI2C1
 path. `make -C emulator input-smoke` verifies both events, a new EVE swap,
 and no reset request on all three machines. This is an initial keyboard route,
 not yet the complete Play control map. Moth's K66 160-pad mapping occurs
-byte-for-byte in all three stock firmware images. The schematic graphic panel
+byte-for-byte in all three stock firmware images. The unbranded graphic panel
 uses that mapping to convert 20 by 8 mouse positions to left or right TCA8418
 scancodes. `make -C emulator panel-input-smoke` confirms a press and release
 on each keypad bus for K66, RT Play, and Play+. The live panel reads an
 atomically published EVE RAM_G/RAM_DL snapshot on each swap and uses the same
-headless renderer as the screenshot checks. Its display is still partial and
-the drawn non-pad controls are placeholders.
+headless renderer as the screenshot checks. The measured 1536×1128 faceplate
+places the 320×240 screen at native 1:1 pixels, with pad and control locations
+derived from the supplied 2304×1692 line image and colors from the supplied
+photo. Its display is still partial and the drawn non-pad controls are
+placeholders.

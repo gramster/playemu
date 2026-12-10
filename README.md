@@ -64,7 +64,7 @@ request a reset. Moth's tested 160-pad keymap is also present byte-for-byte
 in all three stock images. `make -C emulator panel-input-smoke` clicks the
 first and last pads and verifies both keypad buses on all three boards.
 
-Run the schematic graphic panel after `make -C emulator build` and
+Run the unbranded graphic panel after `make -C emulator build` and
 `make -C emulator fat32-smoke`:
 
 ```sh
@@ -76,7 +76,12 @@ make -C emulator panel MACHINE=play-plus
 The panel runs the selected stock firmware in QEMU, displays the latest EVE
 frame, and sends mouse clicks on the 20 by 8 pad grid as press and release
 events. Number keys 1 through 0 send the original ten left-keypad scancodes.
-Its screen keys, knobs, encoder, and LEDs are schematic placeholders for now.
+The faceplate uses measured control positions from the supplied line image and
+colors/material from the supplied photo; see [skin measurements](skin/README.md).
+Its native 1536×1128 image contains a pixel-exact 320×240 screen. The window
+halves the preview on smaller desktops; `python3 panel.py --full-size` forces
+native size when run from the emulator directory. Screen keys, knobs,
+encoder, and LEDs are drawn but their hardware behavior is still pending.
 The display can omit graphics the current EVE renderer does not yet support.
 Closing the window terminates its QEMU process. The panel and its local
 snapshots are under `emulator/.build/panel/`.

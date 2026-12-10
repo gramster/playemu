@@ -49,30 +49,37 @@ static const uint8_t play_pad_ids[2][80] = {
     },
 };
 
-#define PLAY_PANEL_W 1250
-#define PLAY_PANEL_H 600
-#define PLAY_PAD_X 380
-#define PLAY_PAD_Y 20
-#define PLAY_PAD_PITCH 34
-#define PLAY_PAD_SIZE 32
+#define PLAY_PANEL_W 1536
+#define PLAY_PANEL_H 1128
+/* Original 2304x1692 line-image measurements, displayed at 2/3 scale. */
+static const uint16_t play_pad_x[20] = {
+    127, 232, 336, 440, 544, 649, 753, 857, 961, 1065,
+    1170, 1274, 1373, 1477, 1581, 1685, 1790, 1894, 1998, 2102,
+};
+static const uint16_t play_pad_y[8] = {
+    758, 862, 966, 1071, 1178, 1282, 1386, 1490,
+};
 
 static bool play_panel_pad_at(int x, int y, unsigned *bus, uint8_t *code)
 {
-    int dx = x - PLAY_PAD_X;
-    int dy = y - PLAY_PAD_Y;
+    int sx = x * 3 / 2;
+    int sy = y * 3 / 2;
 
-    if (dx < 0 || dy < 0 || dx >= 20 * PLAY_PAD_PITCH ||
-        dy >= 8 * PLAY_PAD_PITCH || dx % PLAY_PAD_PITCH >= PLAY_PAD_SIZE ||
-        dy % PLAY_PAD_PITCH >= PLAY_PAD_SIZE) {
-        return false;
-    }
-    unsigned id = (dy / PLAY_PAD_PITCH) * 20 + dx / PLAY_PAD_PITCH;
-    for (unsigned side = 0; side < 2; side++) {
-        for (unsigned i = 0; i < 80; i++) {
-            if (play_pad_ids[side][i] == id) {
-                *bus = side;
-                *code = i + 1;
-                return true;
+    for (unsigned row = 0; row < 8; row++) {
+        if (sy >= play_pad_y[row] && sy < play_pad_y[row] + 83) {
+            for (unsigned col = 0; col < 20; col++) {
+                if (sx >= play_pad_x[col] && sx < play_pad_x[col] + 84) {
+                    unsigned id = row * 20 + col;
+                    for (unsigned side = 0; side < 2; side++) {
+                        for (unsigned i = 0; i < 80; i++) {
+                            if (play_pad_ids[side][i] == id) {
+                                *bus = side;
+                                *code = i + 1;
+                                return true;
+                            }
+                        }
+                    }
+                }
             }
         }
     }

@@ -265,6 +265,7 @@ static void play_eve_process_cmd(uint8_t *mem, uint16_t *read_pos,
     unsigned limit = 1024;
     static uint32_t font_addr[32];
     static uint32_t font_first[32];
+    static bool font_set[32];
 
     while (*read_pos != write_pos && limit--) {
         uint32_t word = play_eve_cmd_word(mem, *read_pos);
@@ -322,6 +323,7 @@ static void play_eve_process_cmd(uint8_t *mem, uint16_t *read_pos,
             unsigned handle = play_eve_cmd_word(mem, *read_pos) & 31;
             font_addr[handle] = play_eve_cmd_word(mem, (*read_pos + 4) & 0xfff);
             font_first[handle] = play_eve_cmd_word(mem, (*read_pos + 8) & 0xfff);
+            font_set[handle] = true;
             *read_pos = (*read_pos + 12) & 0xfff;
         } else if (word == 0xffffff43) { /* CMD_SETBITMAP. */
             *read_pos = (*read_pos + 12) & 0xfff;
@@ -347,13 +349,12 @@ static void play_eve_process_cmd(uint8_t *mem, uint16_t *read_pos,
             }
             unsigned font = font_options & 31;
             uint32_t fa = font_addr[font];
-            if (fa && fa < 1 * MiB - 256) {
+            if (font_set[font] && fa < 1 * MiB - 256) {
                 unsigned fmt = play_eve_ram_word(mem, fa + 0x80);
                 unsigned stride = play_eve_ram_word(mem, fa + 0x84);
                 unsigned width = play_eve_ram_word(mem, fa + 0x88);
                 unsigned height = play_eve_ram_word(mem, fa + 0x8c);
-                unsigned source = play_eve_ram_word(mem, fa + 0x90) -
-                                  font_first[font] * stride * height;
+                unsigned source = play_eve_ram_word(mem, fa + 0x90);
                 int x = (int16_t)xy;
                 int y = (int16_t)(xy >> 16);
                 unsigned opts = font_options >> 16;
@@ -379,11 +380,14 @@ static void play_eve_process_cmd(uint8_t *mem, uint16_t *read_pos,
                                      (width << 9) | height);
                     play_eve_emit_dl(mem, dl_offset, 0x1f000001);
                     for (const unsigned char *p = (void *)label; *p; p++) {
-                        if (x >= 0 && x <= 511 && y >= 0 && y <= 511) {
+                        if (*p >= font_first[font] &&
+                            *p - font_first[font] <= 127 &&
+                            x >= 0 && x <= 511 && y >= 0 && y <= 511) {
                             play_eve_emit_dl(mem, dl_offset, 0x80000000 |
                                              ((uint32_t)x << 21) |
                                              ((uint32_t)y << 12) |
-                                             (font << 7) | *p);
+                                             (font << 7) |
+                                             (*p - font_first[font]));
                         }
                         x += mem[fa + *p];
                     }

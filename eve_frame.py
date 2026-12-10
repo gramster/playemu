@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render the observed FT81x startup bitmap from a Play QEMU snapshot."""
+"""Render supported FT81x display-list graphics from a Play QEMU snapshot."""
 
 import argparse
 import struct

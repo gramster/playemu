@@ -48,6 +48,12 @@ live panel input remain incomplete.
 The binary `*.swap2.peve` files beside the PPMs contain the 1 MiB EVE RAM_G
 and 8 KiB RAM_DL snapshot for further renderer work.
 
+`make -C emulator ui-smoke` boots the three stock images with populated FAT32
+cards, captures their fifth EVE swap, and checks that the main-screen lists
+contain custom-font glyphs and visible pixels on both sides of the panel.
+The generated `emulator/.build/frames/play-*-ui.ppm` files are headless
+previews; EVE effects and input are still incomplete.
+
 `make -C emulator card-smoke` attaches a generated blank 64 MiB card to each
 profile and checks stock SD commands. The QEMU card-backed controller is
 selected with `-drive if=sd,format=raw,file=<image>`; without a drive, the

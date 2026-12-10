@@ -108,6 +108,11 @@ display lists. K66 emits labels including `Project`, `Overdrive`, `Bit Depth`,
 main-screen lists contain hundreds of bytes rather than the earlier 16-byte
 black clear list. The current renderer still shows only parts of those lists,
 so this is evidence of firmware progress, not a complete interactive UI.
+Font handle 8 is registered at RAM_G address zero and uses first character 32;
+its glyphs require interpreting that address as a valid font table and
+subtracting the first character from each bitmap cell. `make -C emulator
+ui-smoke` checks that all three fifth-swap lists include handles 8, 11, and
+12 and yield visible pixels on both halves of the panel.
 
 ## Next checkpoints
 

@@ -292,7 +292,8 @@ static void play_eve_process_cmd(uint8_t *mem, uint16_t *read_pos,
             if (dst < 4 * MiB && bytes <= 4 * MiB - dst) {
                 memset(mem + dst, value, bytes);
             }
-        } else if (word == 0xffffff3b) { /* CMD_SETBITMAP: three words. */
+        } else if (word == 0xffffff3b ||
+                   word == 0xffffff43) { /* CMD_SETFONT2 / CMD_SETBITMAP. */
             *read_pos = (*read_pos + 12) & 0xfff;
         } else if (word == 0xffffff0c) { /* CMD_TEXT: x/y, font/options, NUL string. */
             *read_pos = (*read_pos + 8) & 0xfff;

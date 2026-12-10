@@ -33,8 +33,10 @@ frame (`02000000 26000007 00000000`) on all three boards. A minimal SDHC
 model reports a stable clock and no card at `0x400b1024`, letting the K66
 image proceed into its main loop. All three images then publish drawing
 commands through FT81x `RAM_CMD` and `REG_CMD_WRITE`. The emulator now consumes
-`CMD_DLSTART`, raw display-list words, `CMD_SETBITMAP`, `CMD_TEXT` framing,
+`CMD_DLSTART`, raw display-list words, `CMD_TEXT` framing,
 `CMD_MEMCPY`, `CMD_APPEND`, `CMD_MEMZERO`, `CMD_MEMSET`, and `CMD_SWAP`. The
+parser also recognizes `CMD_SETFONT2` (`0xffffff3b`) and `CMD_SETBITMAP`
+(`0xffffff43`) framing; their EVE side effects remain incomplete. The
 second swap on every board contains the same 136-byte display list, with
 bitmap setup, a bitmap draw, and text command; RT Play and Play+ then submit
 a 16-byte clear-to-black third list. `make -C emulator smoke` checks K66's
@@ -98,6 +100,8 @@ at least eight seconds and rejects a guest SYSRESETREQ on all three boards.
    headless frame beyond the startup bitmap for each board. Setting
    `PLAY_EVE_SNAPSHOT_MAX` above two captures later swaps (up to 32) for
    diagnosis. Current card-backed runs still show black lists after startup.
+   Play+ subsequently reaches a MemManage fault at `0x600c4c5c` while reading
+   through an invalid pointer `0xf8802301`; that fault needs a separate trace.
 3. Model live control inputs and subsequent UI frames.
 4. Once the panel devices exist, use the same display and LED state as the
    graphic skin and headless screenshot path.

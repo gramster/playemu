@@ -21,6 +21,7 @@
 #include "qemu/timer.h"
 #include "qemu/log.h"
 #include "qemu/audio.h"
+#include "chardev/char-fe.h"
 #include "system/address-spaces.h"
 #include "system/block-backend.h"
 #include "system/blockdev.h"
@@ -191,6 +192,34 @@ typedef struct PlaySDController {
     bool clock_logged;
 } PlaySDController;
 
+typedef struct PlayMidiUart {
+    MemoryRegion mr;
+    CharFrontend chr;
+    qemu_irq irq;
+    bool rt;
+    uint32_t baud;
+    uint32_t ctrl;
+    uint32_t fifo;
+    uint32_t water;
+    uint8_t rx[256];
+    unsigned rx_head;
+    unsigned rx_count;
+} PlayMidiUart;
+
+typedef struct PlayAudioQueue {
+    AudioBackend *backend;
+    SWVoiceOut *voice;
+    uint8_t data[64 * KiB];
+    size_t read_pos;
+    size_t count;
+    size_t prefill;
+    bool started;
+    uint64_t dropped;
+    uint64_t emitted;
+    int64_t trace_start_us;
+    int64_t trace_last_us;
+} PlayAudioQueue;
+
 typedef struct PlayK66Machine {
     MachineState parent;
     ARMv7MState armv7m;
@@ -219,6 +248,7 @@ typedef struct PlayK66Machine {
     uint8_t held_button; /* mux channel plus one; zero means released. */
     unsigned held_bus;
     PlaySDController sdhc;
+    PlayMidiUart midi;
     uint32_t spi2_regs[32];
     uint32_t spi2_rx;
     bool spi2_rx_valid;
@@ -256,9 +286,11 @@ typedef struct PlayK66Machine {
     uint8_t dmamux_regs[16];
     uint32_t i2s_tcsr;
     QEMUTimer *audio_timer;
+    int64_t audio_next_ns;
     qemu_irq dma1_irq;
     AudioBackend *audio_be;
     SWVoiceOut *audio_voice;
+    PlayAudioQueue audio_queue;
     Notifier audio_exit;
     QEMUTimer *led_dma_timer;
     qemu_irq dma0_irq;
@@ -342,6 +374,7 @@ typedef struct PlayRTMachine {
     MemoryRegion dcdc;
     uint32_t dcdc_regs[4];
     MemoryRegion usb1_cap;
+    PlayMidiUart midi;
     PlaySDController usdhc1;
     MemoryRegion dwt;
     uint32_t dwt_ctrl;
@@ -356,9 +389,11 @@ typedef struct PlayRTMachine {
     MemoryRegion dma;
     uint8_t dma_regs[0x1400];
     QEMUTimer *audio_dma_timer;
+    int64_t audio_next_ns;
     qemu_irq audio_dma_irq;
     AudioBackend *audio_be;
     SWVoiceOut *audio_voice;
+    PlayAudioQueue audio_queue;
     Notifier audio_exit;
     bool audio_second_half;
     unsigned audio_irqs;
@@ -393,6 +428,145 @@ static void play_ram(MemoryRegion *region, const char *name,
 {
     memory_region_init_ram(region, NULL, name, bytes, &error_fatal);
     memory_region_add_subregion(get_system_memory(), base, region);
+}
+
+/* Both boards use a 31250-baud MIDI DIN UART.  -serial supplies a raw byte
+ * stream: QEMU's chardev handles the host transport while these registers
+ * retain the status and interrupt behavior expected by the stock drivers. */
+static void play_midi_irq(PlayMidiUart *s)
+{
+    bool receive = s->rx_count && (s->ctrl & (s->rt ? 0x200000 : 0x20));
+    bool transmit = s->ctrl & (s->rt ? 0x800000 : 0x80);
+    qemu_set_irq(s->irq, receive || transmit);
+}
+
+static int play_midi_can_receive(void *opaque)
+{
+    PlayMidiUart *s = opaque;
+    return sizeof(s->rx) - s->rx_count;
+}
+
+static void play_midi_receive(void *opaque, const uint8_t *buf, int size)
+{
+    PlayMidiUart *s = opaque;
+
+    for (int i = 0; i < size && s->rx_count < sizeof(s->rx); i++) {
+        s->rx[(s->rx_head + s->rx_count++) % sizeof(s->rx)] = buf[i];
+    }
+    play_midi_irq(s);
+}
+
+static uint8_t play_midi_pop(PlayMidiUart *s)
+{
+    uint8_t value = 0;
+
+    if (s->rx_count) {
+        value = s->rx[s->rx_head];
+        s->rx_head = (s->rx_head + 1) % sizeof(s->rx);
+        s->rx_count--;
+        if (s->chr.chr) {
+            qemu_chr_fe_accept_input(&s->chr);
+        }
+    }
+    play_midi_irq(s);
+    return value;
+}
+
+static void play_midi_transmit(PlayMidiUart *s, uint8_t value)
+{
+    if (s->chr.chr) {
+        qemu_chr_fe_write_all(&s->chr, &value, 1);
+    }
+    play_midi_irq(s);
+}
+
+static uint64_t play_midi_read(void *opaque, hwaddr offset, unsigned size)
+{
+    PlayMidiUart *s = opaque;
+
+    if (s->rt) {
+        switch (offset) {
+        case 0x00: return 0x04010003; /* VERID */
+        case 0x04: return 0;          /* one-byte FIFOs */
+        case 0x10: return s->baud;
+        case 0x14: return 0xc00000 | (s->rx_count ? 0x200000 : 0);
+        case 0x18: return s->ctrl;
+        case 0x1c: return play_midi_pop(s);
+        case 0x28: return s->fifo;
+        case 0x2c: return (s->water & 0x00ff00ff) |
+                          (MIN(s->rx_count, 255u) << 24);
+        default: return 0;
+        }
+    }
+    switch (offset) {
+    case 0x02: return 0;             /* C1: 8N1 */
+    case 0x03: return s->ctrl;
+    case 0x04: return 0xc0 | (s->rx_count ? 0x20 : 0); /* S1 */
+    case 0x07: return play_midi_pop(s);
+    default: return 0;
+    }
+}
+
+static void play_midi_write(void *opaque, hwaddr offset, uint64_t value,
+                            unsigned size)
+{
+    PlayMidiUart *s = opaque;
+
+    if (s->rt) {
+        switch (offset) {
+        case 0x08:
+            if (value & 2) {
+                s->rx_count = 0;
+                s->rx_head = 0;
+                s->ctrl = 0;
+            }
+            break;
+        case 0x10: s->baud = value; break;
+        case 0x18: s->ctrl = value; break;
+        case 0x1c: play_midi_transmit(s, value); break;
+        case 0x28: s->fifo = value; break;
+        case 0x2c: s->water = value; break;
+        default: break;
+        }
+    } else {
+        if (offset == 0x03) {
+            s->ctrl = value;
+        } else if (offset == 0x07) {
+            play_midi_transmit(s, value);
+        }
+    }
+    play_midi_irq(s);
+}
+
+static const MemoryRegionOps play_midi_k66_ops = {
+    .read = play_midi_read, .write = play_midi_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 1, .valid.max_access_size = 1,
+};
+
+static const MemoryRegionOps play_midi_rt_ops = {
+    .read = play_midi_read, .write = play_midi_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 4, .valid.max_access_size = 4,
+};
+
+static void play_midi_init(PlayMidiUart *s, MachineState *machine,
+                           DeviceState *core, bool rt)
+{
+    s->rt = rt;
+    s->irq = qdev_get_gpio_in(core, rt ? 24 : 66);
+    memory_region_init_io(&s->mr, OBJECT(machine),
+                          rt ? &play_midi_rt_ops : &play_midi_k66_ops,
+                          s, rt ? "play-rt.lpuart5" : "play-k66.uart4",
+                          rt ? 0x30 : 0x10);
+    memory_region_add_subregion_overlap(get_system_memory(),
+                                        rt ? 0x40190000 : 0x400ea000,
+                                        &s->mr, 1);
+    if (serial_hd(0)) {
+        qemu_chr_fe_init(&s->chr, serial_hd(0), &error_fatal);
+        qemu_chr_fe_set_handlers(&s->chr, play_midi_can_receive,
+                                 play_midi_receive, NULL, NULL, s, NULL, true);
+    }
 }
 
 static uint32_t play_eve_dl_word(const uint8_t *mem, unsigned word)
@@ -498,6 +672,14 @@ static void play_led_snapshot(hwaddr source)
         return;
     }
     cpu_physical_memory_read(source, wire, sizeof(wire));
+    if (getenv("PLAY_LED_RAW") && memchr(wire, 0x07, sizeof(wire))) {
+        g_autofree char *raw_path = g_strdup_printf("%s.active.pwire", prefix);
+        FILE *raw = fopen(raw_path, "wb");
+        if (raw) {
+            fwrite(wire, 1, sizeof(wire), raw);
+            fclose(raw);
+        }
+    }
     for (unsigned led = 0; led < 322; led++) {
         uint8_t gbr[3] = {0};
         for (unsigned byte = 0; byte < 3; byte++) {
@@ -526,13 +708,31 @@ static void play_led_snapshot(hwaddr source)
     }
 }
 
+static void play_audio_flush(PlayAudioQueue *queue)
+{
+    while (queue->count && queue->voice) {
+        size_t n = MIN(queue->count, sizeof(queue->data) - queue->read_pos);
+        size_t written = audio_be_write(queue->backend, queue->voice,
+                                        queue->data + queue->read_pos, n);
+        if (!written) {
+            break;
+        }
+        queue->read_pos = (queue->read_pos + written) % sizeof(queue->data);
+        queue->count -= written;
+    }
+}
+
 static void play_audio_callback(void *opaque, int free_bytes)
 {
-    /* The stock DMA clock supplies samples; the backend may request more. */
+    PlayAudioQueue *queue = opaque;
+
+    if (queue->started) {
+        play_audio_flush(queue);
+    }
 }
 
 static void play_audio_open(MachineState *machine, AudioBackend **backend,
-                            SWVoiceOut **voice)
+                            SWVoiceOut **voice, PlayAudioQueue *queue)
 {
     struct audsettings settings = {
         .freq = 44100,
@@ -544,22 +744,67 @@ static void play_audio_open(MachineState *machine, AudioBackend **backend,
     if (!machine->audiodev) {
         return;
     }
+    if (getenv("PLAY_AUDIO_PREFILL")) {
+        queue->prefill = MIN(strtoul(getenv("PLAY_AUDIO_PREFILL"), NULL, 10),
+                             sizeof(queue->data));
+    }
     *backend = audio_be_by_name(machine->audiodev, &error_fatal);
-    *voice = audio_be_open_out(*backend, NULL, "play.out", NULL,
+    *voice = audio_be_open_out(*backend, NULL, "play.out", queue,
                                play_audio_callback, &settings);
-    audio_be_set_active_out(*backend, *voice, true);
+    queue->backend = *backend;
+    queue->voice = *voice;
+    if (!queue->prefill) {
+        audio_be_set_active_out(*backend, *voice, true);
+        queue->started = true;
+    }
 }
 
-static void play_audio_emit(AudioBackend *backend, SWVoiceOut *voice,
-                            hwaddr source)
+static void play_audio_emit(PlayAudioQueue *queue, hwaddr source)
 {
     uint8_t pcm[512];
+    size_t tail;
 
-    if (!voice) {
+    if (!queue->voice) {
         return;
     }
     cpu_physical_memory_read(source, pcm, sizeof(pcm));
-    audio_be_write(backend, voice, pcm, sizeof(pcm));
+    queue->emitted += sizeof(pcm);
+    if (getenv("PLAY_AUDIO_TRACE")) {
+        int64_t now_us = g_get_monotonic_time();
+
+        if (!queue->trace_start_us) {
+            queue->trace_start_us = now_us;
+            queue->trace_last_us = now_us;
+        } else if (now_us - queue->trace_last_us >= 5000000) {
+            double seconds = (now_us - queue->trace_start_us) / 1000000.0;
+            fprintf(stderr, "play.audio: %.1fs emitted=%" PRIu64
+                    " rate=%.0f bytes/s queued=%zu dropped=%" PRIu64 "\n",
+                    seconds, queue->emitted, queue->emitted / seconds,
+                    queue->count, queue->dropped);
+            queue->trace_last_us = now_us;
+        }
+    }
+    if (queue->started) {
+        play_audio_flush(queue);
+    }
+    if (sizeof(queue->data) - queue->count < sizeof(pcm)) {
+        size_t drop = sizeof(pcm) - (sizeof(queue->data) - queue->count);
+        queue->read_pos = (queue->read_pos + drop) % sizeof(queue->data);
+        queue->count -= drop;
+        queue->dropped += drop;
+    }
+    tail = (queue->read_pos + queue->count) % sizeof(queue->data);
+    size_t first = MIN(sizeof(pcm), sizeof(queue->data) - tail);
+    memcpy(queue->data + tail, pcm, first);
+    memcpy(queue->data, pcm + first, sizeof(pcm) - first);
+    queue->count += sizeof(pcm);
+    if (!queue->started && queue->count >= queue->prefill) {
+        audio_be_set_active_out(queue->backend, queue->voice, true);
+        queue->started = true;
+    }
+    if (queue->started) {
+        play_audio_flush(queue);
+    }
 }
 
 static void play_k66_audio_exit(Notifier *notifier, void *data)
@@ -983,8 +1228,10 @@ static void play_k66_audio_schedule(PlayK66Machine *s)
         (play_k66_dma_reg(s, 0xc, 4) & 2) &&
         s->dmamux_regs[1] == 0x8d && !timer_pending(s->audio_timer)) {
         /* 256 16-bit samples = 128 stereo frames per half at 44.1 kHz. */
-        timer_mod(s->audio_timer,
-                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 2902500);
+        if (!s->audio_next_ns) {
+            s->audio_next_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 2902494;
+        }
+        timer_mod(s->audio_timer, s->audio_next_ns);
     }
 }
 
@@ -997,6 +1244,12 @@ static void play_k66_led_dma_complete(void *opaque)
 
     if (dest != 0x4002c034 || count != 322 * 24) {
         return;
+    }
+    if (getenv("PLAY_LED_RAW") && s->led_frames == 0) {
+        fprintf(stderr, "play-k66.led: SOFF=%d NBYTES=%u ATTR=0x%x\n",
+                (int16_t)play_k66_dma_reg(s, 0x1004, 2),
+                play_k66_dma_reg(s, 0x1008, 4),
+                play_k66_dma_reg(s, 0x1006, 2));
     }
     play_led_snapshot(source);
     play_k66_dma_set(s, 0x1000, source + count, 4);
@@ -1021,7 +1274,7 @@ static void play_k66_audio_tick(void *opaque)
     if (dst != 0x4002f022 || nbytes != 2) {
         return;
     }
-    play_audio_emit(s->audio_be, s->audio_voice, src);
+    play_audio_emit(&s->audio_queue, src);
     src += 512;
     if (s->audio_second_half) {
         src += (int32_t)play_k66_dma_reg(s, 0x102c, 4);
@@ -1035,6 +1288,7 @@ static void play_k66_audio_tick(void *opaque)
         qemu_log_mask(LOG_UNIMP, "play-k66.audio: DMA1 half interrupt %u\n",
                       s->audio_irqs);
     }
+    s->audio_next_ns += 2902494;
     play_k66_audio_schedule(s);
 }
 
@@ -1839,7 +2093,8 @@ static void play_k66_init(MachineState *machine)
 
     s->dma0_irq = qdev_get_gpio_in(core, 0);
     s->dma1_irq = qdev_get_gpio_in(core, 1);
-    play_audio_open(machine, &s->audio_be, &s->audio_voice);
+    play_audio_open(machine, &s->audio_be, &s->audio_voice,
+                    &s->audio_queue);
     if (s->audio_voice) {
         s->audio_exit.notify = play_k66_audio_exit;
         qemu_add_exit_notifier(&s->audio_exit);
@@ -1857,6 +2112,7 @@ static void play_k66_init(MachineState *machine)
     s->eve_mem[0x302000] = 0x7c; /* FT81x REG_ID. */
 
     create_unimplemented_device("play-k66.peripherals", 0x40000000, 0x01000000);
+    play_midi_init(&s->midi, machine, core, false);
     memory_region_init_io(&s->dma, OBJECT(machine), &play_k66_dma_ops,
                           s, "play-k66.dma", sizeof(s->dma_regs));
     memory_region_add_subregion_overlap(get_system_memory(), 0x40008000,
@@ -2503,7 +2759,7 @@ static void play_rt_audio_dma_complete(void *opaque)
         dest != 0x40384020 || nbytes != 32 || count != 32) {
         return;
     }
-    play_audio_emit(s->audio_be, s->audio_voice, source);
+    play_audio_emit(&s->audio_queue, source);
     if (s->audio_second_half) {
         uint32_t next = play_rt_dma_reg(s, 0x1018, 4);
         uint8_t descriptor[0x20];
@@ -2521,8 +2777,8 @@ static void play_rt_audio_dma_complete(void *opaque)
         qemu_log_mask(LOG_UNIMP, "play-rt.audio: DMA0 half interrupt %u\n",
                       s->audio_irqs);
     }
-    timer_mod(s->audio_dma_timer,
-              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 2902500);
+    s->audio_next_ns += 2902494;
+    timer_mod(s->audio_dma_timer, s->audio_next_ns);
 }
 
 static void play_rt_led_dma_complete(void *opaque)
@@ -2538,6 +2794,12 @@ static void play_rt_led_dma_complete(void *opaque)
                       "play-rt.led: DMA5 skipped src=0x%08x dst=0x%08x count=%u\n",
                       source, dest, count);
         return;
+    }
+    if (getenv("PLAY_LED_RAW") && s->led_frames == 0) {
+        fprintf(stderr, "play-rt.led: SOFF=%d NBYTES=%u ATTR=0x%x\n",
+                (int16_t)play_rt_dma_reg(s, tcd + 4, 2),
+                play_rt_dma_reg(s, tcd + 8, 4),
+                play_rt_dma_reg(s, tcd + 6, 2));
     }
     play_led_snapshot(source);
     play_rt_dma_set(s, tcd + 0x16, 0, 2); /* TX CITER exhausted. */
@@ -2584,8 +2846,11 @@ static void play_rt_dma_write(void *opaque, hwaddr offset,
         play_rt_dma_set(s, 0xc,
                         play_rt_dma_reg(s, 0xc, 4) | (1u << channel), 4);
         if (channel == 0 && !timer_pending(s->audio_dma_timer)) {
-            timer_mod(s->audio_dma_timer,
-                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 2902500);
+            if (!s->audio_next_ns) {
+                s->audio_next_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                                   2902494;
+            }
+            timer_mod(s->audio_dma_timer, s->audio_next_ns);
         }
         if (channel == 5 && !timer_pending(s->led_dma_timer)) {
             timer_mod(s->led_dma_timer,
@@ -2873,7 +3138,9 @@ static void play_rt_common_init(MachineState *machine, hwaddr image_base)
     sysbus_realize(SYS_BUS_DEVICE(core), &error_fatal);
 
     create_unimplemented_device("play-rt.peripherals", 0x40000000, 0x04000000);
-    play_audio_open(machine, &s->audio_be, &s->audio_voice);
+    play_midi_init(&s->midi, machine, core, true);
+    play_audio_open(machine, &s->audio_be, &s->audio_voice,
+                    &s->audio_queue);
     if (s->audio_voice) {
         s->audio_exit.notify = play_rt_audio_exit;
         qemu_add_exit_notifier(&s->audio_exit);

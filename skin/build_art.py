@@ -49,15 +49,21 @@ def round_rect(img, box, radius, color, thickness=-1):
                         thickness, cv2.LINE_AA)
 
 
-def label(img, text, cx, y, scale=0.5):
-    width, _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, scale, 1)[0]
+def label(img, text, cx, y, scale=0.62, max_width=130):
+    thickness = 2
+    width = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX,
+                            scale, thickness)[0][0]
+    if width > max_width:
+        scale *= max_width / width
+        width = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX,
+                                scale, thickness)[0][0]
     cv2.putText(img, text, (cx - width // 2, y), cv2.FONT_HERSHEY_SIMPLEX,
-                scale, bgr((238, 241, 242)), 1, cv2.LINE_AA)
+                scale, bgr((250, 250, 250)), thickness, cv2.LINE_AA)
 
 
-def label_lines(img, lines, cx, y, scale=0.5, gap=15):
+def label_lines(img, lines, cx, y, scale=0.62, gap=17, max_width=130):
     for line in lines:
-        label(img, line, cx, y, scale)
+        label(img, line, cx, y, scale, max_width)
         y += gap
 
 
@@ -143,7 +149,7 @@ def build(texture_path: Path) -> np.ndarray:
     for col, lines in enumerate(bottom_labels, 16):
         cx = scaled(PAD_X[col]) + scaled(PAD_W) // 2
         label_lines(img, lines, cx, scaled(PAD_Y[-1] + PAD_H) + 16,
-                    scale=0.44, gap=14)
+                    scale=0.56, gap=16, max_width=55)
     return img
 
 

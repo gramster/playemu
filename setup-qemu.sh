@@ -28,6 +28,19 @@ fi
     echo 'QEMU model link points elsewhere' >&2; exit 1;
 }
 
+# CoreAudio on multichannel interfaces can keep its native channel layout and
+# sample rate despite QEMU's requested stereo/44.1 kHz format. Reuse the
+# validated Delugemu backend fix so Play audio is converted to the real device.
+audio_patch="$here/qemu-patches/0001-coreaudio-multichannel-and-sample-rate.patch"
+if git -C "$dest" apply --reverse --check "$audio_patch" 2>/dev/null; then
+    : # already applied
+elif git -C "$dest" apply --check "$audio_patch"; then
+    git -C "$dest" apply "$audio_patch"
+else
+    echo "QEMU CoreAudio patch does not apply cleanly: $audio_patch" >&2
+    exit 1
+fi
+
 meson="$dest/hw/arm/meson.build"
 kconfig="$dest/hw/arm/Kconfig"
 rg -q "CONFIG_PLAY_CE.*play_ce.c" "$meson" ||

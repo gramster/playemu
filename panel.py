@@ -11,7 +11,7 @@ import zlib
 from functools import lru_cache
 from pathlib import Path
 
-from eve_frame import HEIGHT, WIDTH, load_snapshot, render
+from eve_frame import HEIGHT, WIDTH, EveRenderer, load_snapshot, render
 from qemu_env import snapshot_env
 from skin.layout import (PAD_H, PAD_W, PAD_X, PAD_Y, PANEL_H, PANEL_W,
                          SCREEN_X, SCREEN_Y, ENCODER, KNOB_X, KNOB_Y,
@@ -69,9 +69,9 @@ def compose(screen: bytes, pressed_pad: int | None = None,
     return bytes(pixels)
 
 
-def write_ppm(path: Path, pixels: bytes) -> None:
+def write_ppm(path: Path, pixels: bytes, height: int = PANEL_H) -> None:
     temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_bytes(f"P6\n{PANEL_W} {PANEL_H}\n255\n".encode() + pixels)
+    temporary.write_bytes(f"P6\n{PANEL_W} {height}\n255\n".encode() + pixels)
     temporary.replace(path)
 
 
@@ -85,6 +85,10 @@ class Panel:
         self.prefix = args.out_dir / args.machine
         self.snapshot = Path(f"{self.prefix}.latest.peve")
         self.snapshot.unlink(missing_ok=True)
+        for swap in range(2, 33):
+            Path(f"{self.prefix}.swap{swap}.peve").unlink(missing_ok=True)
+        self.next_swap = 2
+        self.eve_renderer = EveRenderer()
         self.led_snapshot = Path(f"{self.prefix}.latest.pled")
         self.led_snapshot.unlink(missing_ok=True)
         self.ppm = args.out_dir / f"{args.machine}.panel.ppm"
@@ -97,17 +101,24 @@ class Panel:
         self.qmp_errors: list[str] = []
         self.closed = False
         self.root = tk.Tk()
-        self.view_divisor = (1 if args.full_size or
-                             (self.root.winfo_screenwidth() >= PANEL_W + 30 and
-                              self.root.winfo_screenheight() >= PANEL_H + 70)
-                             else 2)
+        screen_width = self.root.winfo_screenwidth()
+        screen_height = self.root.winfo_screenheight()
+        compact_native = (screen_width >= PANEL_W + 30 and
+                          screen_height >= PANEL_H - 88 + 35)
+        self.crop_top = (80 if compact_native and
+                         screen_height < PANEL_H + 70 and
+                         not args.full_size else 0)
+        self.crop_bottom = 8 if self.crop_top else 0
+        self.view_divisor = (1 if args.full_size or self.crop_top or
+                             (screen_width >= PANEL_W + 30 and
+                              screen_height >= PANEL_H + 70) else 2)
         self.root.title(f"Play CE stock firmware — {args.machine}")
-        self.canvas = tk.Canvas(self.root, width=PANEL_W // self.view_divisor,
-                                height=PANEL_H // self.view_divisor,
-                                highlightthickness=0)
+        # Aqua Tk 8/9 can leave a Canvas image item blank even when the
+        # PhotoImage contains pixels. A Label presents the same image and
+        # still receives the panel's pointer and wheel events.
+        self.canvas = tk.Label(self.root, borderwidth=0, highlightthickness=0)
         self.canvas.pack()
         self.image = None
-        self.image_item = self.canvas.create_image(0, 0, anchor="nw")
         self.canvas.bind("<ButtonPress-1>", self.mouse_down)
         self.canvas.bind("<ButtonRelease-1>", self.mouse_up)
         self.canvas.bind("<MouseWheel>", self.mouse_wheel)
@@ -121,11 +132,14 @@ class Panel:
         env = snapshot_env(args.out_dir)
         env["PLAY_EVE_SNAPSHOT"] = str(self.prefix)
         env["PLAY_EVE_SNAPSHOT_LATEST"] = "1"
+        env["PLAY_EVE_SNAPSHOT_MAX"] = "32"
         machine_spec = args.machine
         audiodev = None
         if args.audio:
             machine_spec += ",audiodev=play"
-            audiodev = "coreaudio,id=play"
+            audiodev = ("coreaudio,id=play,out.buffer-length=30000,"
+                        "out.buffer-count=8")
+            env["PLAY_AUDIO_PREFILL"] = "8192"
         elif args.record_wav:
             machine_spec += ",audiodev=play"
             args.record_wav.parent.mkdir(parents=True, exist_ok=True)
@@ -171,19 +185,21 @@ class Panel:
         self.input_events(events)
 
     def mouse_down(self, event) -> None:
-        x, y = event.x * self.view_divisor, event.y * self.view_divisor
+        x = event.x * self.view_divisor
+        y = event.y * self.view_divisor + self.crop_top
         self.pressed_pad = hit_pad(x, y)
         self.pointer(x, y, True)
         self.redraw()
 
     def mouse_up(self, event) -> None:
         self.pointer(event.x * self.view_divisor,
-                     event.y * self.view_divisor, False)
+                     event.y * self.view_divisor + self.crop_top, False)
         self.pressed_pad = None
         self.redraw()
 
     def mouse_wheel(self, event) -> None:
-        x, y = event.x * self.view_divisor, event.y * self.view_divisor
+        x = event.x * self.view_divisor
+        y = event.y * self.view_divisor + self.crop_top
         sx, sy = x * 3 // 2, y * 3 // 2
         bx, by, bw, bh = ENCODER
         over_encoder = bx <= sx < bx + bw and by <= sy < by + bh
@@ -221,22 +237,37 @@ class Panel:
             "key": {"type": "qcode", "data": key}, "down": False}}])
 
     def redraw(self) -> None:
-        write_ppm(self.ppm, compose(self.screen, self.pressed_pad, self.leds))
+        pixels = compose(self.screen, self.pressed_pad, self.leds)
+        height = PANEL_H - self.crop_top - self.crop_bottom
+        if self.crop_top:
+            row_bytes = PANEL_W * 3
+            pixels = pixels[self.crop_top * row_bytes:
+                            (PANEL_H - self.crop_bottom) * row_bytes]
+        write_ppm(self.ppm, pixels, height)
         full_image = self.tk.PhotoImage(file=str(self.ppm))
         self.image = (full_image if self.view_divisor == 1 else
                       full_image.subsample(self.view_divisor))
-        self.canvas.itemconfigure(self.image_item, image=self.image)
+        self.canvas.configure(image=self.image)
 
     def poll(self) -> None:
         if self.proc.poll() is not None:
             self.root.title(f"Play emulator exited ({self.proc.returncode})")
             return
         redraw = False
+        while self.next_swap <= 32:
+            numbered = Path(f"{self.prefix}.swap{self.next_swap}.peve")
+            try:
+                ram_g, dl = load_snapshot(numbered)
+            except (FileNotFoundError, ValueError):
+                break
+            self.screen = self.eve_renderer.render(ram_g, dl)
+            self.next_swap += 1
+            redraw = True
         try:
             mtime = self.snapshot.stat().st_mtime_ns
             if mtime != self.frame_mtime:
                 ram_g, dl = load_snapshot(self.snapshot)
-                self.screen = render(ram_g, dl)
+                self.screen = self.eve_renderer.render(ram_g, dl)
                 self.frame_mtime = mtime
                 redraw = True
         except FileNotFoundError:

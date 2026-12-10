@@ -1,7 +1,14 @@
 #!/usr/bin/env python3
-"""Render supported FT81x display-list graphics from a Play QEMU snapshot."""
+"""Render supported FT81x display-list graphics from a Play QEMU snapshot.
+
+Rounded primitive coverage is adapted from FreePlay's MIT-licensed EVE
+renderer; see third_party/FreePlay-LICENSE.
+"""
+
+from __future__ import annotations
 
 import argparse
+import math
 import struct
 from pathlib import Path
 
@@ -10,6 +17,11 @@ WIDTH = 320
 HEIGHT = 240
 RAM_G_BYTES = 1024 * 1024
 RAM_DL_BYTES = 8 * 1024
+
+
+def signed15(value: int) -> int:
+    value &= 0x7fff
+    return value - 0x8000 if value & 0x4000 else value
 
 
 def load_snapshot(path: Path) -> tuple[bytes, list[int]]:
@@ -24,58 +36,73 @@ def load_snapshot(path: Path) -> tuple[bytes, list[int]]:
     return ram_g, list(struct.unpack(f"<{dl_bytes // 4}I", dl))
 
 
-def render(ram_g: bytes, dl: list[int]) -> bytes:
+def render(ram_g: bytes, dl: list[int],
+           handles: list[dict] | None = None) -> bytes:
     pixels = bytearray(WIDTH * HEIGHT * 3)
-    handles = [dict(source=0, fmt=0, stride=0, height=0, width=0) for _ in range(32)]
+    if handles is None:
+        handles = [dict(source=0, fmt=0, stride=0, height=0, width=0)
+                   for _ in range(32)]
     handle = 0
     primitive = 0
     previous = None
     frac = 4
-    line_width = 1
+    line_width = 16
     scissor = (0, 0, WIDTH, HEIGHT)
     clear = (0, 0, 0)
     tint = (255, 255, 255)
     opacity = 255
+    blend = (2, 4)  # SRC_ALPHA, ONE_MINUS_SRC_ALPHA
     context = []
 
-    def plot(x: int, y: int) -> None:
+    def plot(x: int, y: int, coverage: float = 1.0) -> None:
         sx, sy, sw, sh = scissor
         if 0 <= x < WIDTH and 0 <= y < HEIGHT and sx <= x < sx + sw and sy <= y < sy + sh:
             dst = (y * WIDTH + x) * 3
+            alpha = min(1.0, max(0.0, opacity * coverage / 255))
+            destination = 0.0 if blend == (2, 0) else 1 - alpha
             for channel in range(3):
                 old = pixels[dst + channel]
-                pixels[dst + channel] = (tint[channel] * opacity +
-                                         old * (255 - opacity)) // 255
+                pixels[dst + channel] = int(tint[channel] * alpha +
+                                            old * destination)
 
-    def shape_vertex(x: int, y: int) -> None:
+    def shape_vertex(x: float, y: float) -> None:
         nonlocal previous
         if previous is not None:
             ax, ay = previous
             if primitive == 9:  # RECTS
-                grow = max(0, line_width - 1)
-                for py in range(min(ay, y) - grow, max(ay, y) + grow + 1):
-                    for px in range(min(ax, x) - grow, max(ax, x) + grow + 1):
-                        plot(px, py)
+                radius = max(line_width / 16, 1)
+                x0, x1 = sorted((ax, x))
+                y0, y1 = sorted((ay, y))
+                rx0, ry0 = x0 - radius + 1, y0 - radius + 1
+                rx1, ry1 = x1 + radius - 1, y1 + radius - 1
+                for py in range(max(0, math.floor(ry0 - 1)),
+                                min(HEIGHT, math.ceil(ry1 + 1) + 1)):
+                    for px in range(max(0, math.floor(rx0 - 1)),
+                                    min(WIDTH, math.ceil(rx1 + 1) + 1)):
+                        X, Y = px + .5, py + .5
+                        qx = max(rx0 + radius - X, X - (rx1 - radius), 0)
+                        qy = max(ry0 + radius - Y, Y - (ry1 - radius), 0)
+                        if qx > 0 and qy > 0:
+                            coverage = .5 + radius - math.hypot(qx, qy)
+                        else:
+                            coverage = min(X - rx0, rx1 - X, Y - ry0, ry1 - Y) + .5
+                        if coverage > 0:
+                            plot(px, py, min(1, coverage))
                 previous = None
                 return
             if primitive in (3, 4):  # LINES, LINE_STRIP
-                dx, dy = abs(x - ax), -abs(y - ay)
-                sx = 1 if ax < x else -1
-                sy = 1 if ay < y else -1
-                err = dx + dy
-                while True:
-                    for oy in range(line_width):
-                        for ox in range(line_width):
-                            plot(ax + ox, ay + oy)
-                    if ax == x and ay == y:
-                        break
-                    twice = 2 * err
-                    if twice >= dy:
-                        err += dy
-                        ax += sx
-                    if twice <= dx:
-                        err += dx
-                        ay += sy
+                half_width = line_width / 16
+                dx, dy = x - ax, y - ay
+                length2 = dx * dx + dy * dy or 1e-9
+                for py in range(max(0, math.floor(min(ay, y) - half_width - 1)),
+                                min(HEIGHT, math.ceil(max(ay, y) + half_width + 1) + 1)):
+                    for px in range(max(0, math.floor(min(ax, x) - half_width - 1)),
+                                    min(WIDTH, math.ceil(max(ax, x) + half_width + 1) + 1)):
+                        X, Y = px + .5, py + .5
+                        t = max(0, min(1, ((X - ax) * dx + (Y - ay) * dy) / length2))
+                        coverage = half_width + .5 - math.hypot(X - ax - t * dx, Y - ay - t * dy)
+                        if coverage > 0:
+                            plot(px, py, min(1, coverage))
                 if primitive == 3:
                     previous = None
                     return
@@ -108,23 +135,17 @@ def render(ram_g: bytes, dl: list[int]) -> bytes:
                     alpha = 255 if ram_g[addr] & (128 >> (bx & 7)) else 0
                 else:
                     continue
-                coverage = alpha * opacity // 255
-                if not coverage:
-                    continue
-                dst = (py * WIDTH + px) * 3
-                for channel in range(3):
-                    old = pixels[dst + channel]
-                    pixels[dst + channel] = (tint[channel] * coverage +
-                                             old * (255 - coverage)) // 255
+                if alpha:
+                    plot(px, py, alpha / 255)
 
     for word in dl:
         if word == 0:
             break
         if word >> 30 == 1:  # VERTEX2F
-            x = ((word >> 15) & 0x7fff) >> frac
-            y = (word & 0x7fff) >> frac
+            x = signed15(word >> 15) / (1 << frac)
+            y = signed15(word) / (1 << frac)
             if primitive == 1:
-                bitmap_at(x, y)
+                bitmap_at(round(x), round(y))
             else:
                 shape_vertex(x, y)
             continue
@@ -148,6 +169,8 @@ def render(ram_g: bytes, dl: list[int]) -> bytes:
             handles[handle]["height"] = word & 511
         elif op == 8:  # BITMAP_SIZE
             handles[handle]["width"] = (word >> 9) & 511
+        elif op == 11:  # BLEND_FUNC
+            blend = ((word >> 3) & 7, word & 7)
         elif op == 16:  # COLOR_A
             opacity = word & 255
         elif op == 31:  # BEGIN
@@ -157,7 +180,7 @@ def render(ram_g: bytes, dl: list[int]) -> bytes:
             primitive = 0
             previous = None
         elif op == 14:  # LINE_WIDTH, in sixteenths of a pixel
-            line_width = max(1, (word & 4095) // 16)
+            line_width = word & 4095
         elif op == 27:  # SCISSOR_XY
             scissor = ((word >> 11) & 2047, word & 2047, scissor[2], scissor[3])
         elif op == 28:  # SCISSOR_SIZE
@@ -172,11 +195,22 @@ def render(ram_g: bytes, dl: list[int]) -> bytes:
             frac = word & 7
         elif op == 34:  # SAVE_CONTEXT
             context.append((handle, primitive, previous, frac, line_width,
-                            scissor, clear, tint, opacity))
+                            scissor, clear, tint, opacity, blend))
         elif op == 35 and context:  # RESTORE_CONTEXT
             (handle, primitive, previous, frac, line_width,
-             scissor, clear, tint, opacity) = context.pop()
+             scissor, clear, tint, opacity, blend) = context.pop()
     return bytes(pixels)
+
+
+class EveRenderer:
+    """Keep FT81x bitmap handle registers across consecutive display lists."""
+
+    def __init__(self) -> None:
+        self.handles = [dict(source=0, fmt=0, stride=0, height=0, width=0)
+                        for _ in range(32)]
+
+    def render(self, ram_g: bytes, dl: list[int]) -> bytes:
+        return render(ram_g, dl, self.handles)
 
 
 def main() -> None:

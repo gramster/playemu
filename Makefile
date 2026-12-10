@@ -3,7 +3,7 @@ QEMU := .qemu-src
 QEMU_BINARY := $(QEMU)/build/qemu-system-arm
 FIRMWARE := .build/firmware
 
-.PHONY: setup build fixtures smoke frames card-smoke fat32-smoke ui-smoke input-smoke panel-input-smoke knob-ui-smoke led-smoke audio-smoke audio-output-smoke sample-import-smoke sample-playback-smoke panel
+.PHONY: setup build fixtures smoke frames card-smoke fat32-smoke ui-smoke input-smoke panel-input-smoke knob-ui-smoke led-smoke audio-smoke audio-output-smoke sample-import-smoke sample-playback-smoke midi-uart-smoke panel
 
 setup:
 	./setup-qemu.sh
@@ -61,6 +61,9 @@ sample-import-smoke: fat32-smoke
 
 sample-playback-smoke: sample-import-smoke
 	@$(PYTHON) sample_playback_smoke.py --qemu $(QEMU_BINARY) --firmware-dir $(FIRMWARE) --card-dir .build/frames --out-dir .build/frames
+
+midi-uart-smoke: fixtures
+	@$(PYTHON) midi_uart_smoke.py --qemu $(QEMU_BINARY) --firmware-dir $(FIRMWARE) --out-dir .build/frames
 
 panel: fixtures
 	@$(PYTHON) panel.py --machine $(or $(MACHINE),play-rt)

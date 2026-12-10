@@ -37,15 +37,18 @@ also submits its first display swap. The
 first lists clear the panel to black, then all three submit drawing commands
 and a second display swap through the FT81x command FIFO. With an attached
 FAT32 card, all three build main-screen display lists and issue menu labels.
-The EVE renderer remains incomplete, but a local graphic panel can display
-its current output and send pad clicks to the stock firmware.
+The local graphic panel displays EVE output and sends pad clicks to the stock
+firmware. Its renderer retains bitmap handle state across the first 32 swaps
+and draws the stock rounded rectangles and lines with subpixel coverage.
 
 `make -C emulator frames` captures the second EVE swap from each stock image
 and writes `emulator/.build/frames/play-*.ppm`. Its headless renderer handles
 the observed bitmap, custom-font text, lines, rectangles, and clear
 instructions. All three second frames show the same centered Polyend startup
-bitmap. Later swaps can contain stock menu text; full EVE graphics remain
-incomplete.
+bitmap. Later swaps can contain stock menu text. In a captured Play+
+main-screen sequence, the first two swaps matched FreePlay's EVE renderer
+exactly; the next two differed by at most one RGB level in 488 of 76,800
+pixels. Other graphics paths still need validation.
 The binary `*.swap2.peve` files beside the PPMs contain the 1 MiB EVE RAM_G
 and 8 KiB RAM_DL snapshot for further renderer work.
 
@@ -78,9 +81,11 @@ frame, and sends mouse clicks on the 20 by 8 pad grid as press and release
 events. Number keys 1 through 0 send the original ten left-keypad scancodes.
 The faceplate uses measured control positions from the supplied line image and
 colors/material from the supplied photo; see [skin measurements](skin/README.md).
-Its native 1536×1128 image contains a pixel-exact 320×240 screen. The window
-halves the preview on smaller desktops; `python3 panel.py --full-size` forces
-native size when run from the emulator directory. Screen/right buttons and
+Its native 1536×1128 image contains a pixel-exact 320×240 screen. On a
+1920×1080 desktop the window trims the unused top and bottom margins to keep
+the controls and display at native resolution; it halves the preview if the
+desktop is smaller. `python3 panel.py --full-size` forces the complete native
+image when run from the emulator directory. Screen/right buttons and
 encoder push now reach the stock 12-way GPIO mux on all three boards: GPIOA
 on K66, GPIO2 selects plus GPIO1 input on RT Play and Play+. Scroll over the
 main encoder or any of the 15 knobs to turn it. K66 receives encoder pin
@@ -111,11 +116,20 @@ screen remains fixed.
 LED DMA interrupt, and checks that all three firmwares produce the same
 colored 322-LED frame. Set `PLAY_EVE_SNAPSHOT=<prefix>` when running QEMU
 directly to save the latest decoded colors in `<prefix>.latest.pled`.
+`make -C emulator midi-uart-smoke` checks three-byte receive and transmit
+through the K66 UART4 and RT LPUART4 register models, each connected to a
+QEMU host pipe. This verifies the DIN register and byte transport; it does
+not exercise the stock firmware's MIDI parser or the USB MIDI interface.
 `make -C emulator audio-smoke` verifies RT Play and Play+ take periodic eDMA0
 half-buffer interrupts, execute their stock audio callbacks, and keep drawing
 the display. K66's DMA1 audio interrupt is covered by `smoke`.
 The panel accepts `--audio` to play the stock 44.1 kHz stereo stream through
 macOS CoreAudio, or `--record-wav <path>` to save it through QEMU's WAV backend.
+The local QEMU build carries the Delugemu CoreAudio patch for host sample-rate
+and multichannel layouts. The panel also uses an audio staging queue and a
+larger CoreAudio buffer for steadier live playback. Both board models schedule
+their 128-frame DMA blocks from an absolute 44.1 kHz sample clock, keeping
+playback speed stable when a QEMU callback runs late.
 `make -C emulator audio-output-smoke` checks a valid WAV stream from each
 board. The empty test cards contain no samples, so those recordings are silent.
 `make -C emulator sample-import-smoke` copies each populated test card, adds
@@ -125,12 +139,28 @@ imported PCM payload matches on K66 Play, RT Play, and Play+.
 presses Play, and verifies matching 440 Hz output from all three QEMU WAV
 recordings.
 
+For a local test with full factory projects, run `make -C emulator fat32-smoke`
+and then:
+
+```sh
+python3 emulator/factory_project_smoke.py \
+  --play-zip "$HOME/Downloads/Polyend_Play_SD_1.4-20231117.zip" \
+  --plus-zip "$HOME/Downloads/Play_Plus_SD_1.3.0.zip"
+```
+
+This opt-in check uses the neighboring `freeplay` repository's FAT32 writer.
+It opens House on K66 Play and RT Play, and Play+ Beatz on Play+, through the
+stock project browser, checks that every project pattern and sample reaches
+the workspace, presses Play, and verifies nonzero stereo output. It only
+writes extracted factory files, card images, and recordings to ignored
+`emulator/.build/` paths; do not add those files to Git.
+
 The `play-k66` skeleton maps 2 MiB flash, 64 KiB lower SRAM, 192 KiB upper
 SRAM, 32 MiB external SDRAM, and the K66 peripheral window. The RT machines
 map FlexSPI flash, ITCM, DTCM, OCRAM, and two 16 MiB SDRAM windows. Play+ also
 copies code into ITCM during startup. These are candidate addresses from the
 stock and Moth SDK analyses. Subsequent epic tasks complete EVE rendering,
-controls, SD transactions, audio, MIDI and Moth images.
+MIDI and USB transport, and Moth images.
 
 The pinned QEMU commit is `6e9a825c1d4e7b62d072e99a89ecd1a74c7f0d55`.
 The emulator's machine source is GPL-2.0-or-later because it links into QEMU.

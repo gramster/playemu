@@ -118,8 +118,23 @@ colored 322-LED frame. Set `PLAY_EVE_SNAPSHOT=<prefix>` when running QEMU
 directly to save the latest decoded colors in `<prefix>.latest.pled`.
 `make -C emulator midi-uart-smoke` checks three-byte receive and transmit
 through the K66 UART4 and RT LPUART4 register models, each connected to a
-QEMU host pipe. This verifies the DIN register and byte transport; it does
-not exercise the stock firmware's MIDI parser or the USB MIDI interface.
+QEMU host pipe. This verifies the DIN register and byte transport, but does
+not exercise the stock firmware's MIDI parser.
+`make -C emulator usb-midi-smoke` attaches a virtual USB host to serial port
+1, enumerates all three stock images, and sends separate USB MIDI note on/off
+packets. The K66 USB FS model uses its BDT and IRQ53; the RT boards use their
+USB1 queue heads and IRQ113. K66's stock configuration descriptor places MIDI
+OUT on endpoint 5 and MIDI IN on endpoint 4. The RT boards use endpoint 1.
+The second serial pipe carries raw four-byte USB MIDI event packets in both
+directions; for example, `-serial none -serial pipe:/path/to/usb-midi`.
+`make -C emulator usb-midi-loopback-smoke` also builds the Play+ USB loopback
+app with the repo-local Arm toolchain and checks that note on/off packets return
+byte for byte through USB IN. With `../moth-sdk` available,
+`make -C emulator usb-midi-moth-smoke` builds a K66 loopback fixture from
+Moth's SDK, keeping all compiler outputs in ignored `emulator/.build/`, and
+checks the same round trip on endpoints 3 OUT and 4 IN. Stock firmware accepts
+and rearms the OUT endpoint in all three models. Its MIDI parser and stock
+USB IN behavior still need direct verification.
 `make -C emulator audio-smoke` verifies RT Play and Play+ take periodic eDMA0
 half-buffer interrupts, execute their stock audio callbacks, and keep drawing
 the display. K66's DMA1 audio interrupt is covered by `smoke`.
@@ -155,12 +170,11 @@ the workspace, presses Play, and verifies nonzero stereo output. It only
 writes extracted factory files, card images, and recordings to ignored
 `emulator/.build/` paths; do not add those files to Git.
 
-The `play-k66` skeleton maps 2 MiB flash, 64 KiB lower SRAM, 192 KiB upper
+The `play-k66` machine maps 2 MiB flash, 64 KiB lower SRAM, 192 KiB upper
 SRAM, 32 MiB external SDRAM, and the K66 peripheral window. The RT machines
 map FlexSPI flash, ITCM, DTCM, OCRAM, and two 16 MiB SDRAM windows. Play+ also
 copies code into ITCM during startup. These are candidate addresses from the
-stock and Moth SDK analyses. Subsequent epic tasks complete EVE rendering,
-MIDI and USB transport, and Moth images.
+stock and Moth SDK analyses. Moth images remain an epic task.
 
 The pinned QEMU commit is `6e9a825c1d4e7b62d072e99a89ecd1a74c7f0d55`.
 The emulator's machine source is GPL-2.0-or-later because it links into QEMU.

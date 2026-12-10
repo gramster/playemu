@@ -29,15 +29,18 @@ and anti-aliasing make individual bounds uncertain by about 1–2 source pixels.
 The display's active area is set inside its measured outline at a 480×360
 source-equivalent rectangle. Scaling all geometry by 2/3 gives a 320×240 EVE
 screen, so the native skin copies every display pixel exactly once. On a
-small desktop the live window shows a uniform half-size preview; `panel.py
---full-size` forces native size. Headless `panel.py --preview` always writes
+1920×1080 desktop the panel trims unused top and bottom margins to retain
+native resolution and all control labels. Smaller desktops show a half-size
+preview; `panel.py --full-size` forces the complete native image. Headless
+`panel.py --preview` always writes
 the native 1536×1128 image.
 
 The photo supplied charcoal brushed metal, dark button and knob tones, pale
 pad caps, and the muted orange accent. Sampled median RGBs were approximately
 case `(53,57,58)`, knob `(40,44,45)`, off pad `(230,234,242)`, blue lit pad
-`(138,215,252)`, and orange button `(231,150,108)`. Blue remains reserved for
-the future live LED model; static pads do not claim a firmware LED state.
+`(138,215,252)`, and orange button `(231,150,108)`. The static pads do not
+claim a firmware LED state; the panel overlays colors decoded from the stock
+LED DMA frame when available.
 The texture was generated from the photo's material and colors, then the
 controls were drawn deterministically. The original images were only read:
 

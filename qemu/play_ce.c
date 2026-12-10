@@ -249,6 +249,19 @@ typedef struct PlayK66Machine {
     unsigned held_bus;
     PlaySDController sdhc;
     PlayMidiUart midi;
+    MemoryRegion usb0;
+    qemu_irq usb0_irq;
+    QEMUTimer *usb0_host_timer;
+    CharFrontend usb0_chr;
+    uint8_t usb0_regs[0x160];
+    uint8_t usb0_rx[256];
+    size_t usb0_rx_count;
+    bool usb0_host_present;
+    bool usb0_host_reset_sent;
+    unsigned usb0_host_stage;
+    unsigned usb0_midi_out_ep;
+    unsigned usb0_midi_in_ep;
+    uint8_t usb0_device_descriptor[18];
     uint32_t spi2_regs[32];
     uint32_t spi2_rx;
     bool spi2_rx_valid;
@@ -373,7 +386,20 @@ typedef struct PlayRTMachine {
     bool semc_ip_done;
     MemoryRegion dcdc;
     uint32_t dcdc_regs[4];
-    MemoryRegion usb1_cap;
+    MemoryRegion usb1;
+    uint32_t usb1_regs[0x200 / 4];
+    qemu_irq usb1_irq;
+    QEMUTimer *usb1_host_timer;
+    bool usb1_host_present;
+    bool usb1_host_reset_sent;
+    bool usb1_host_setup_sent;
+    unsigned usb1_host_stage;
+    bool usb1_host_configured;
+    uint8_t usb1_device_descriptor[18];
+    bool usb1_device_descriptor_seen;
+    CharFrontend usb1_chr;
+    uint8_t usb1_midi_rx[64];
+    unsigned usb1_midi_rx_count;
     PlayMidiUart midi;
     PlaySDController usdhc1;
     MemoryRegion dwt;
@@ -2062,6 +2088,200 @@ static void play_sd_controller_init(MachineState *machine,
                            &error_fatal);
 }
 
+/* K66 USB FS uses four eight-byte BDT entries per endpoint. The optional
+ * second serial port carries raw four-byte USB MIDI event packets. */
+static uint32_t play_k66_usb0_bdt(PlayK66Machine *s)
+{
+    return ((uint32_t)s->usb0_regs[0xb4] << 24) |
+           ((uint32_t)s->usb0_regs[0xb0] << 16) |
+           ((uint32_t)s->usb0_regs[0x9c] << 8);
+}
+
+static void play_k66_usb0_irq(PlayK66Machine *s)
+{
+    qemu_set_irq(s->usb0_irq,
+                 !!(s->usb0_regs[0x80] & s->usb0_regs[0x84]));
+}
+
+static bool play_k66_usb0_token(PlayK66Machine *s, unsigned ep, bool tx,
+                                const uint8_t *out, unsigned out_len,
+                                uint8_t *in, unsigned *in_len, uint8_t pid)
+{
+    uint32_t base = play_k66_usb0_bdt(s);
+    if (!base || ep >= 16 || !(s->usb0_regs[0xc0 + ep * 4] &
+                               (tx ? 4 : 8))) {
+        return false;
+    }
+    for (unsigned odd = 0; odd < 2; odd++) {
+        unsigned idx = (ep << 2) | ((unsigned)tx << 1) | odd;
+        uint32_t bdt[2], count;
+        cpu_physical_memory_read(base + idx * 8, bdt, sizeof(bdt));
+        if (!(bdt[0] & 0x80)) {
+            continue;
+        }
+        count = bdt[0] >> 16;
+        if (tx) {
+            if (in && in_len) {
+                *in_len = MIN(count, *in_len);
+                cpu_physical_memory_read(bdt[1], in, *in_len);
+            }
+        } else if (out_len <= count) {
+            if (out_len) {
+                cpu_physical_memory_write(bdt[1], out, out_len);
+            }
+            count = out_len;
+        } else {
+            continue;
+        }
+        bdt[0] = (count << 16) | (pid << 2) | (bdt[0] & 0x40);
+        cpu_physical_memory_write(base + idx * 8, bdt, 4);
+        s->usb0_regs[0x90] = idx << 2;
+        s->usb0_regs[0x80] |= 8; /* TOKDNE */
+        if (getenv("PLAY_USB_TRACE")) {
+            fprintf(stderr, "play-k66.usb0: ep%u %s %u bytes pid=%x\n",
+                    ep, tx ? "IN" : "OUT", count, pid);
+        }
+        play_k66_usb0_irq(s);
+        return true;
+    }
+    return false;
+}
+
+static void play_k66_usb0_host_tick(void *opaque)
+{
+    PlayK66Machine *s = opaque;
+    static const uint8_t setup[3][8] = {
+        {0x80, 6, 0, 1, 0, 0, 18, 0},
+        {0, 5, 1, 0, 0, 0, 0, 0},
+        {0, 9, 1, 0, 0, 0, 0, 0},
+    };
+    unsigned length = sizeof(s->usb0_device_descriptor);
+
+    if (!s->usb0_host_reset_sent) {
+        s->usb0_regs[0x80] |= 1;
+        s->usb0_host_reset_sent = true;
+        play_k66_usb0_irq(s);
+    } else if (s->usb0_host_stage < 9 && !(s->usb0_regs[0x80] & 8)) {
+        switch (s->usb0_host_stage) {
+        case 0: case 3: case 5:
+            if (play_k66_usb0_token(s, 0, false,
+                    setup[s->usb0_host_stage == 0 ? 0 :
+                          s->usb0_host_stage == 3 ? 1 : 2], 8,
+                    NULL, NULL, 0xd)) {
+                s->usb0_host_stage++;
+            }
+            break;
+        case 1:
+            if (play_k66_usb0_token(s, 0, true, NULL, 0,
+                    s->usb0_device_descriptor, &length, 9)) {
+                if (getenv("PLAY_USB_TRACE")) {
+                    fprintf(stderr, "play-k66.usb0: device descriptor");
+                    for (unsigned i = 0; i < length; i++) {
+                        fprintf(stderr, " %02x", s->usb0_device_descriptor[i]);
+                    }
+                    fprintf(stderr, "\n");
+                }
+                /* Stock K66 and Moth's composite expose different MIDI
+                 * endpoint numbers in their configuration descriptors. */
+                if (s->usb0_device_descriptor[8] == 0x09 &&
+                    s->usb0_device_descriptor[9] == 0x12) {
+                    s->usb0_midi_out_ep = 3;
+                    s->usb0_midi_in_ep = 4;
+                } else {
+                    s->usb0_midi_out_ep = 5;
+                    s->usb0_midi_in_ep = 4;
+                }
+                s->usb0_host_stage++;
+            }
+            break;
+        case 2:
+            if (play_k66_usb0_token(s, 0, false, NULL, 0,
+                    NULL, NULL, 1)) s->usb0_host_stage++;
+            break;
+        case 4: case 6:
+            if (play_k66_usb0_token(s, 0, true, NULL, 0,
+                    NULL, NULL, 9)) s->usb0_host_stage +=
+                        s->usb0_host_stage == 4 ? 1 : 3;
+            break;
+        }
+    }
+    if (s->usb0_host_stage == 9 && getenv("PLAY_USB_TRACE")) {
+        fprintf(stderr, "play-k66.usb0: host configured device\n");
+        s->usb0_host_stage++;
+    }
+    if (s->usb0_host_stage >= 9 && !(s->usb0_regs[0x80] & 8)) {
+        if (s->usb0_rx_count >= 4) {
+            unsigned n = MIN(s->usb0_rx_count & ~3u, 64u);
+            if (play_k66_usb0_token(s, s->usb0_midi_out_ep, false,
+                                    s->usb0_rx, n,
+                                    NULL, NULL, 1)) {
+                memmove(s->usb0_rx, s->usb0_rx + n,
+                        s->usb0_rx_count - n);
+                s->usb0_rx_count -= n;
+            }
+        } else {
+            uint8_t packet[64];
+            unsigned n = sizeof(packet);
+            if (play_k66_usb0_token(s, s->usb0_midi_in_ep, true, NULL, 0,
+                                    packet, &n, 9) && n) {
+                qemu_chr_fe_write_all(&s->usb0_chr, packet, n);
+            }
+        }
+    }
+    timer_mod(s->usb0_host_timer,
+              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1000000);
+}
+
+static int play_k66_usb0_can_receive(void *opaque)
+{
+    PlayK66Machine *s = opaque;
+    return sizeof(s->usb0_rx) - s->usb0_rx_count;
+}
+
+static void play_k66_usb0_receive(void *opaque, const uint8_t *buf, int size)
+{
+    PlayK66Machine *s = opaque;
+    size_t n = MIN(size, sizeof(s->usb0_rx) - s->usb0_rx_count);
+    memcpy(s->usb0_rx + s->usb0_rx_count, buf, n);
+    s->usb0_rx_count += n;
+}
+
+static uint64_t play_k66_usb0_read(void *opaque, hwaddr offset, unsigned size)
+{
+    PlayK66Machine *s = opaque;
+    return offset < sizeof(s->usb0_regs) ? s->usb0_regs[offset] : 0;
+}
+
+static void play_k66_usb0_write(void *opaque, hwaddr offset,
+                                uint64_t value, unsigned size)
+{
+    PlayK66Machine *s = opaque;
+    if (offset >= sizeof(s->usb0_regs)) return;
+    if (getenv("PLAY_USB_TRACE")) {
+        fprintf(stderr, "play-k66.usb0: write +%03" HWADDR_PRIx
+                "=%02" PRIx64 "\n", offset, value & 0xff);
+    }
+    if (offset == 0x80 || offset == 0x88 || offset == 0x10) {
+        s->usb0_regs[offset] &= ~(uint8_t)value;
+    } else {
+        s->usb0_regs[offset] = value;
+    }
+    if (offset == 0x84 && (value & 1) && s->usb0_host_present &&
+        !s->usb0_host_reset_sent) {
+        timer_mod(s->usb0_host_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 10000000);
+    }
+    play_k66_usb0_irq(s);
+}
+
+static const MemoryRegionOps play_k66_usb0_ops = {
+    .read = play_k66_usb0_read,
+    .write = play_k66_usb0_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 1,
+};
+
 static void play_k66_init(MachineState *machine)
 {
     PlayK66Machine *s = PLAY_K66_MACHINE(machine);
@@ -2113,6 +2333,20 @@ static void play_k66_init(MachineState *machine)
 
     create_unimplemented_device("play-k66.peripherals", 0x40000000, 0x01000000);
     play_midi_init(&s->midi, machine, core, false);
+    s->usb0_irq = qdev_get_gpio_in(core, 53);
+    s->usb0_host_present = serial_hd(1) != NULL;
+    if (s->usb0_host_present) {
+        qemu_chr_fe_init(&s->usb0_chr, serial_hd(1), &error_fatal);
+        qemu_chr_fe_set_handlers(&s->usb0_chr, play_k66_usb0_can_receive,
+                                 play_k66_usb0_receive, NULL, NULL, s, NULL,
+                                 true);
+    }
+    s->usb0_host_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                      play_k66_usb0_host_tick, s);
+    memory_region_init_io(&s->usb0, OBJECT(machine), &play_k66_usb0_ops, s,
+                          "play-k66.usb0", sizeof(s->usb0_regs));
+    memory_region_add_subregion_overlap(get_system_memory(), 0x40072000,
+                                        &s->usb0, 1);
     memory_region_init_io(&s->dma, OBJECT(machine), &play_k66_dma_ops,
                           s, "play-k66.dma", sizeof(s->dma_regs));
     memory_region_add_subregion_overlap(get_system_memory(), 0x40008000,
@@ -3087,14 +3321,294 @@ static const QemuInputHandler play_rt_input_handler = {
     .event = play_rt_input_event,
 };
 
-static uint64_t play_rt_usb1_cap_read(void *opaque, hwaddr offset,
-                                       unsigned size)
+/* USB1 is a ChipIdea device controller on the RT boards. These registers
+ * retain the guest's endpoint schedule and interrupt state; host transfers
+ * will consume the queue heads through this same controller model. */
+static void play_rt_usb1_irq(PlayRTMachine *s)
 {
-    return 0x88; /* USB1 DCCPARAMS: device capable, eight endpoints. */
+    qemu_set_irq(s->usb1_irq,
+                 !!(s->usb1_regs[0x144 / 4] & s->usb1_regs[0x148 / 4]));
 }
 
-static const MemoryRegionOps play_rt_usb1_cap_ops = {
-    .read = play_rt_usb1_cap_read,
+static void play_rt_usb1_host_reset(void *opaque)
+{
+    PlayRTMachine *s = opaque;
+
+    if (!s->usb1_host_reset_sent) {
+        s->usb1_regs[0x184 / 4] |= 0x201; /* connected, high speed */
+        s->usb1_regs[0x144 / 4] |= 0x40;  /* USB reset interrupt */
+        s->usb1_host_reset_sent = true;
+        timer_mod(s->usb1_host_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1000000);
+        play_rt_usb1_irq(s);
+        return;
+    }
+    if (s->usb1_host_stage < 3) {
+        uint32_t qh = s->usb1_regs[0x158 / 4] & ~0x7ffu;
+        static const uint8_t setup[3][8] = {
+            { 0x80, 6, 0, 1, 0, 0, 18, 0 }, /* device descriptor */
+            { 0, 5, 1, 0, 0, 0, 0, 0 },    /* address 1 */
+            { 0, 9, 1, 0, 0, 0, 0, 0 },    /* configuration 1 */
+        };
+
+        if (!(s->usb1_regs[0x1c0 / 4] & 0x80)) {
+            timer_mod(s->usb1_host_timer,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1000000);
+            return;
+        }
+        cpu_physical_memory_write(qh + 0x28,
+                                  setup[s->usb1_host_stage], 8);
+        s->usb1_regs[0x1ac / 4] |= 1; /* EP0 setup packet pending */
+        s->usb1_regs[0x144 / 4] |= 1; /* USB interrupt */
+        s->usb1_host_setup_sent = true;
+        s->usb1_host_stage++;
+    }
+    play_rt_usb1_irq(s);
+}
+
+static uint64_t play_rt_usb1_read(void *opaque, hwaddr offset, unsigned size)
+{
+    PlayRTMachine *s = opaque;
+
+    switch (offset) {
+    case 0x120: return 1;    /* DCIVERSION */
+    case 0x124: return 0x88; /* DCCPARAMS: device, eight endpoints */
+    case 0x1b0: return 0;    /* EPPRIME has accepted the schedule */
+    case 0x1b4: return 0;    /* EPFLUSH is synchronous in this model */
+    default: return s->usb1_regs[offset / 4];
+    }
+}
+
+static void play_rt_usb1_complete_ep0(PlayRTMachine *s, uint32_t prime)
+{
+    uint32_t base = s->usb1_regs[0x158 / 4] & ~0x7ffu;
+
+    for (unsigned dir = 0; dir < 2; dir++) {
+        uint32_t mask = 1u << (dir * 16);
+        uint32_t qh[4], dtd[4];
+        uint32_t address, token, length;
+
+        if (!(prime & mask)) {
+            continue;
+        }
+        cpu_physical_memory_read(base + dir * 64, qh, sizeof(qh));
+        address = qh[2] & ~31u;
+        if (!address) {
+            continue;
+        }
+        cpu_physical_memory_read(address, dtd, sizeof(dtd));
+        token = dtd[1];
+        if (!(token & 0x80)) {
+            continue;
+        }
+        length = (token >> 16) & 0x7fff;
+        if (dir && length == sizeof(s->usb1_device_descriptor) &&
+            !s->usb1_device_descriptor_seen) {
+            cpu_physical_memory_read(dtd[2], s->usb1_device_descriptor,
+                                     sizeof(s->usb1_device_descriptor));
+            s->usb1_device_descriptor_seen = true;
+            if (getenv("PLAY_USB_TRACE")) {
+                fprintf(stderr, "play-rt.usb1: device descriptor");
+                for (unsigned i = 0; i < sizeof(s->usb1_device_descriptor);
+                     i++) {
+                    fprintf(stderr, " %02x", s->usb1_device_descriptor[i]);
+                }
+                fprintf(stderr, "\n");
+            }
+        }
+        dtd[1] = token & ~0x7fff0080u; /* all bytes transferred, not active */
+        cpu_physical_memory_write(address + 4, &dtd[1], 4);
+        s->usb1_regs[0x1b8 / 4] &= ~mask;
+        s->usb1_regs[0x1bc / 4] |= mask;
+        s->usb1_regs[0x144 / 4] |= 1;
+    }
+}
+
+static void play_rt_usb1_midi_out(PlayRTMachine *s)
+{
+    uint32_t mask = 1u << 1;
+    uint32_t base, qh[4], dtd[4], address, token, requested, transferred;
+
+    if (!s->usb1_host_configured || s->usb1_midi_rx_count < 4 ||
+        !(s->usb1_regs[0x1b8 / 4] & mask)) {
+        return;
+    }
+    base = s->usb1_regs[0x158 / 4] & ~0x7ffu;
+    cpu_physical_memory_read(base + 128, qh, sizeof(qh));
+    address = qh[2] & ~31u;
+    if (!address) {
+        return;
+    }
+    cpu_physical_memory_read(address, dtd, sizeof(dtd));
+    token = dtd[1];
+    if (!(token & 0x80)) {
+        return;
+    }
+    requested = (token >> 16) & 0x7fff;
+    transferred = MIN(requested, s->usb1_midi_rx_count & ~3u);
+    if (!transferred) {
+        return;
+    }
+    cpu_physical_memory_write(dtd[2], s->usb1_midi_rx, transferred);
+    memmove(s->usb1_midi_rx, s->usb1_midi_rx + transferred,
+            s->usb1_midi_rx_count - transferred);
+    s->usb1_midi_rx_count -= transferred;
+    dtd[1] = (token & ~0x7fff0080u) |
+             ((requested - transferred) << 16);
+    cpu_physical_memory_write(address + 4, &dtd[1], 4);
+    s->usb1_regs[0x1b8 / 4] &= ~mask;
+    s->usb1_regs[0x1bc / 4] |= mask;
+    s->usb1_regs[0x144 / 4] |= 1;
+    if (getenv("PLAY_USB_TRACE")) {
+        fprintf(stderr, "play-rt.usb1: MIDI OUT %u bytes\n", transferred);
+    }
+    play_rt_usb1_irq(s);
+}
+
+static void play_rt_usb1_midi_in(PlayRTMachine *s)
+{
+    uint32_t mask = 1u << 17;
+    uint32_t base, qh[4], dtd[4], address, token, requested;
+    uint8_t packet[64];
+
+    if (!s->usb1_host_configured ||
+        !(s->usb1_regs[0x1b8 / 4] & mask)) {
+        return;
+    }
+    base = s->usb1_regs[0x158 / 4] & ~0x7ffu;
+    cpu_physical_memory_read(base + 128 + 64, qh, sizeof(qh));
+    address = qh[2] & ~31u;
+    if (!address) {
+        return;
+    }
+    cpu_physical_memory_read(address, dtd, sizeof(dtd));
+    token = dtd[1];
+    requested = (token >> 16) & 0x7fff;
+    if (!(token & 0x80) || requested > sizeof(packet)) {
+        return;
+    }
+    if (requested) {
+        cpu_physical_memory_read(dtd[2], packet, requested);
+        qemu_chr_fe_write_all(&s->usb1_chr, packet, requested);
+    }
+    dtd[1] = token & ~0x7fff0080u;
+    cpu_physical_memory_write(address + 4, &dtd[1], 4);
+    s->usb1_regs[0x1b8 / 4] &= ~mask;
+    s->usb1_regs[0x1bc / 4] |= mask;
+    s->usb1_regs[0x144 / 4] |= 1;
+    if (getenv("PLAY_USB_TRACE")) {
+        fprintf(stderr, "play-rt.usb1: MIDI IN %u bytes\n", requested);
+    }
+    play_rt_usb1_irq(s);
+}
+
+static int play_rt_usb1_can_receive(void *opaque)
+{
+    PlayRTMachine *s = opaque;
+    return sizeof(s->usb1_midi_rx) - s->usb1_midi_rx_count;
+}
+
+static void play_rt_usb1_receive(void *opaque, const uint8_t *buf, int size)
+{
+    PlayRTMachine *s = opaque;
+    size_t n = MIN(size, sizeof(s->usb1_midi_rx) - s->usb1_midi_rx_count);
+
+    memcpy(s->usb1_midi_rx + s->usb1_midi_rx_count, buf, n);
+    s->usb1_midi_rx_count += n;
+    play_rt_usb1_midi_out(s);
+}
+
+static void play_rt_usb1_write(void *opaque, hwaddr offset,
+                               uint64_t value, unsigned size)
+{
+    PlayRTMachine *s = opaque;
+    uint32_t *reg = &s->usb1_regs[offset / 4];
+
+    if (getenv("PLAY_USB_TRACE") && offset >= 0x140 && offset < 0x200) {
+        fprintf(stderr, "play-rt.usb1: write +0x%03" HWADDR_PRIx
+                " = 0x%08" PRIx64 "\n", offset, value);
+    }
+
+    switch (offset) {
+    case 0x140: /* USBCMD: controller reset self-clears. */
+        if (value & 2) {
+            memset(s->usb1_regs, 0, sizeof(s->usb1_regs));
+        } else {
+            *reg = value;
+        }
+        break;
+    case 0x144: /* USBSTS and EPCOMPLETE are write-one-to-clear. */
+    case 0x1ac: /* EPSETUPSR */
+        *reg &= ~value;
+        break;
+    case 0x1bc: /* EPCOMPLETE */
+        *reg &= ~value;
+        if (s->usb1_host_present && s->usb1_host_stage < 3 &&
+            ((s->usb1_host_stage == 1 &&
+              (value & 0x10001) == 0x10001) ||
+             (s->usb1_host_stage == 2 && (value & 0x10000)))) {
+            timer_mod(s->usb1_host_timer,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1000000);
+        } else if (s->usb1_host_stage == 3 && (value & 0x10000)) {
+            s->usb1_host_configured = true;
+            play_rt_usb1_midi_out(s);
+            if (getenv("PLAY_USB_TRACE")) {
+                fprintf(stderr, "play-rt.usb1: host configured device\n");
+            }
+        }
+        break;
+    case 0x1b0: /* EPPRIME accepts queued endpoint descriptors. */
+        s->usb1_regs[0x1b8 / 4] |= value;
+        if (getenv("PLAY_USB_TRACE")) {
+            uint32_t base = s->usb1_regs[0x158 / 4] & ~0x7ffu;
+            for (unsigned ep = 0; ep < 8; ep++) {
+                for (unsigned dir = 0; dir < 2; dir++) {
+                    if (!(value & (1u << (ep + dir * 16)))) {
+                        continue;
+                    }
+                    uint32_t qh[4], dtd[4];
+                    cpu_physical_memory_read(base + ep * 128 + dir * 64,
+                                             qh, sizeof(qh));
+                    cpu_physical_memory_read(qh[2] & ~31u, dtd,
+                                             sizeof(dtd));
+                    fprintf(stderr, "play-rt.usb1: ep%u %s qh=%08x dtd=%08x"
+                            " token=%08x buf=%08x\n", ep,
+                            dir ? "IN" : "OUT", base + ep * 128 + dir * 64,
+                            qh[2], dtd[1], dtd[2]);
+                }
+            }
+        }
+        if (s->usb1_host_setup_sent) {
+            play_rt_usb1_complete_ep0(s, value);
+        }
+        if (value & 2) {
+            play_rt_usb1_midi_out(s);
+        }
+        if (value & (1u << 17)) {
+            play_rt_usb1_midi_in(s);
+        }
+        break;
+    case 0x1b4: /* EPFLUSH */
+        s->usb1_regs[0x1b8 / 4] &= ~value;
+        break;
+    case 0x120:
+    case 0x124:
+        break; /* read-only capability registers */
+    default:
+        *reg = value;
+        break;
+    }
+    if (offset == 0x140 && (value & 1) && s->usb1_host_present &&
+        !s->usb1_host_reset_sent && !timer_pending(s->usb1_host_timer)) {
+        timer_mod(s->usb1_host_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 10000000);
+    }
+    play_rt_usb1_irq(s);
+}
+
+static const MemoryRegionOps play_rt_usb1_ops = {
+    .read = play_rt_usb1_read,
+    .write = play_rt_usb1_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid.min_access_size = 4,
     .valid.max_access_size = 4,
@@ -3221,11 +3735,20 @@ static void play_rt_common_init(MachineState *machine, hwaddr image_base)
                           s, "play-rt.gpio3", 0x90);
     memory_region_add_subregion_overlap(get_system_memory(), 0x401c0000,
                                         &s->gpio3, 1);
-    memory_region_init_io(&s->usb1_cap, OBJECT(machine),
-                          &play_rt_usb1_cap_ops, s,
-                          "play-rt.usb1-dccparams", 4);
-    memory_region_add_subregion_overlap(get_system_memory(), 0x402e0124,
-                                        &s->usb1_cap, 1);
+    s->usb1_irq = qdev_get_gpio_in(core, 113);
+    s->usb1_host_present = serial_hd(1) != NULL;
+    if (s->usb1_host_present) {
+        qemu_chr_fe_init(&s->usb1_chr, serial_hd(1), &error_fatal);
+        qemu_chr_fe_set_handlers(&s->usb1_chr, play_rt_usb1_can_receive,
+                                 play_rt_usb1_receive, NULL, NULL, s, NULL,
+                                 true);
+    }
+    s->usb1_host_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                      play_rt_usb1_host_reset, s);
+    memory_region_init_io(&s->usb1, OBJECT(machine), &play_rt_usb1_ops, s,
+                          "play-rt.usb1", 0x200);
+    memory_region_add_subregion_overlap(get_system_memory(), 0x402e0000,
+                                        &s->usb1, 1);
     armv7m_load_kernel(s->armv7m.cpu, machine->kernel_filename,
                        image_base, 2 * MiB);
     s->input_handler = qemu_input_handler_register(core, &play_rt_input_handler);
@@ -3287,6 +3810,7 @@ static void play_rt_finalize(Object *obj)
     }
     timer_free(s->audio_dma_timer);
     timer_free(s->led_dma_timer);
+    timer_free(s->usb1_host_timer);
     g_free(s->lpspi3.eve_mem);
 }
 
@@ -3300,6 +3824,7 @@ static void play_k66_finalize(Object *obj)
     timer_free(s->audio_timer);
     timer_free(s->led_dma_timer);
     timer_free(s->encoder_timer);
+    timer_free(s->usb0_host_timer);
     g_free(s->eve_mem);
 }
 

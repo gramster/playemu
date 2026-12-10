@@ -2,8 +2,12 @@ PYTHON ?= python3
 QEMU := .qemu-src
 QEMU_BINARY := $(QEMU)/build/qemu-system-arm
 FIRMWARE := .build/firmware
+LOCAL_CROSS := ../.toolchains/arm-gnu-toolchain-15.3.rel2/Payload/bin/arm-none-eabi-
+CROSS ?= $(if $(wildcard $(LOCAL_CROSS)gcc),$(abspath $(LOCAL_CROSS)),arm-none-eabi-)
+USB_LOOPBACK_ELF := ../replacement/build/usb-image/PlayPlus_CE_USB_MIDI_0.0.1.elf
+USB_LOOPBACK_BIN := $(FIRMWARE)/play-plus-usb-loopback.bin
 
-.PHONY: setup build fixtures smoke frames card-smoke fat32-smoke ui-smoke input-smoke panel-input-smoke knob-ui-smoke led-smoke audio-smoke audio-output-smoke sample-import-smoke sample-playback-smoke midi-uart-smoke panel
+.PHONY: setup build fixtures smoke frames card-smoke fat32-smoke ui-smoke input-smoke panel-input-smoke knob-ui-smoke led-smoke audio-smoke audio-output-smoke sample-import-smoke sample-playback-smoke midi-uart-smoke usb-midi-smoke usb-midi-loopback-smoke usb-midi-moth-smoke panel
 
 setup:
 	./setup-qemu.sh
@@ -64,6 +68,19 @@ sample-playback-smoke: sample-import-smoke
 
 midi-uart-smoke: fixtures
 	@$(PYTHON) midi_uart_smoke.py --qemu $(QEMU_BINARY) --firmware-dir $(FIRMWARE) --out-dir .build/frames
+
+usb-midi-smoke: fat32-smoke
+	@$(PYTHON) usb_midi_smoke.py --qemu $(QEMU_BINARY) --firmware-dir $(FIRMWARE) --card-dir .build/card --out-dir .build/frames
+
+usb-midi-loopback-smoke: usb-midi-smoke
+	@$(MAKE) -C ../replacement usb-midi-image-check CROSS=$(CROSS) PYTHON=$(PYTHON)
+	@mkdir -p $(FIRMWARE)
+	@$(CROSS)objcopy -O binary $(USB_LOOPBACK_ELF) $(USB_LOOPBACK_BIN)
+	@$(PYTHON) usb_midi_smoke.py --qemu $(QEMU_BINARY) --firmware-dir $(FIRMWARE) --card-dir .build/card --out-dir .build/frames --loopback-firmware $(USB_LOOPBACK_BIN)
+
+usb-midi-moth-smoke: usb-midi-smoke
+	@$(MAKE) -f moth_usb_echo.mk moth-usb-echo CROSS=$(CROSS)
+	@$(PYTHON) usb_midi_smoke.py --qemu $(QEMU_BINARY) --firmware-dir $(FIRMWARE) --card-dir .build/card --out-dir .build/frames --moth-loopback-firmware $(FIRMWARE)/moth-k66-usb-echo.bin
 
 panel: fixtures
 	@$(PYTHON) panel.py --machine $(or $(MACHINE),play-rt)

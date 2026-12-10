@@ -5,6 +5,7 @@
 #include "qemu/osdep.h"
 #include "qapi/error.h"
 #include "hw/arm/armv7m.h"
+#include "target/arm/cpu.h"
 #include "hw/arm/boot.h"
 #include "hw/arm/machines-qom.h"
 #include "hw/core/boards.h"
@@ -177,6 +178,7 @@ typedef struct PlayK66Machine {
     PlayK66ADC adc[2];
     MemoryRegion spi2;
     MemoryRegion gpio_a;
+    MemoryRegion port_a;
     MemoryRegion gpio_d;
     MemoryRegion port_e;
     MemoryRegion gpio_e;
@@ -197,6 +199,8 @@ typedef struct PlayK66Machine {
     uint32_t gpio_d_pddr;
     uint32_t gpio_a_pdor;
     uint32_t gpio_a_pddr;
+    uint32_t port_a_pcr[32];
+    uint32_t port_a_isfr;
     unsigned button_sample_logs;
     QEMUTimer *encoder_timer;
     int encoder_steps;
@@ -1104,8 +1108,9 @@ static uint64_t play_k66_gpio_a_read(void *opaque, hwaddr offset,
             if (s->encoder_sampled_phase != s->encoder_phase) {
                 s->encoder_sampled_phase = s->encoder_phase;
                 qemu_log_mask(LOG_UNIMP,
-                              "play-k66.gpio-a: encoder phase %u, pins %u\n",
-                              s->encoder_phase, bits);
+                              "play-k66.gpio-a: encoder phase %u, pins %u, lr 0x%08x\n",
+                              s->encoder_phase, bits,
+                              current_cpu ? ARM_CPU(current_cpu)->env.regs[14] : 0);
             }
         }
         if (!s->held_button ||
@@ -1154,10 +1159,64 @@ static const MemoryRegionOps play_k66_gpio_a_ops = {
     .valid.max_access_size = 4,
 };
 
+static uint64_t play_k66_port_a_read(void *opaque, hwaddr offset,
+                                     unsigned size)
+{
+    PlayK66Machine *s = opaque;
+    unsigned shift = (offset & 3) * 8;
+    uint32_t value = 0;
+
+    if (offset < 0x80) {
+        unsigned pin = offset >> 2;
+        /* Other pins retain the earlier unimplemented-register behavior;
+         * stock startup uses their zero readback during pin setup. */
+        value = pin == 12 || pin == 13 ? s->port_a_pcr[pin] : 0;
+    } else if ((offset & ~3u) == 0xa0) {
+        value = s->port_a_isfr;
+    }
+    return (value >> shift) & ((1ull << (size * 8)) - 1);
+}
+
+static void play_k66_port_a_write(void *opaque, hwaddr offset,
+                                  uint64_t value, unsigned size)
+{
+    PlayK66Machine *s = opaque;
+    unsigned shift = (offset & 3) * 8;
+    uint32_t bits = value << shift;
+    uint32_t mask = ((1ull << (size * 8)) - 1) << shift;
+
+    if (offset < 0x80) {
+        unsigned pin = offset >> 2;
+        if (pin == 12 || pin == 13) {
+            s->port_a_pcr[pin] = (s->port_a_pcr[pin] & ~mask) |
+                                 (bits & mask & ~(1u << 24));
+        }
+        if (bits & (1u << 24)) {
+            s->port_a_isfr &= ~(1u << pin);
+        }
+    } else if ((offset & ~3u) == 0xa0) {
+        s->port_a_isfr &= ~bits; /* ISFR is W1C. */
+    }
+}
+
+static const MemoryRegionOps play_k66_port_a_ops = {
+    .read = play_k66_port_a_read,
+    .write = play_k66_port_a_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+};
+
 static void play_k66_encoder_tick(void *opaque)
 {
     PlayK66Machine *s = opaque;
+    const uint8_t *sequence;
+    unsigned old_bits, new_bits;
+    unsigned changed;
 
+    sequence = s->encoder_direction > 0 ?
+               play_encoder_cw : play_encoder_ccw;
+    old_bits = s->encoder_phase ? sequence[s->encoder_phase] : 3;
     if (s->encoder_phase == 4) {
         s->encoder_phase = 0;
         s->encoder_sampled_phase = 0;
@@ -1171,6 +1230,23 @@ static void play_k66_encoder_tick(void *opaque)
         s->encoder_phase = 1;
     } else {
         s->encoder_phase++;
+    }
+    sequence = s->encoder_direction > 0 ?
+               play_encoder_cw : play_encoder_ccw;
+    new_bits = sequence[s->encoder_phase];
+    changed = old_bits ^ new_bits;
+    for (unsigned bit = 0; bit < 2; bit++) {
+        unsigned pin = 12 + bit;
+        if ((changed & (1u << bit)) &&
+            ((s->port_a_pcr[pin] >> 16) & 15) == 11) {
+            s->port_a_isfr |= 1u << pin;
+        }
+    }
+    if (s->port_a_isfr & (3u << 12)) {
+        qemu_log_mask(LOG_UNIMP,
+                      "play-k66.port-a: encoder IRQ flags 0x%08x PCR12 0x%08x PCR13 0x%08x\n",
+                      s->port_a_isfr, s->port_a_pcr[12], s->port_a_pcr[13]);
+        qemu_irq_pulse(qdev_get_gpio_in(DEVICE(&s->armv7m), 59));
     }
     timer_mod(s->encoder_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 50);
 }
@@ -1574,6 +1650,10 @@ static void play_k66_init(MachineState *machine)
                           s, "play-k66.gpio-a", 0x18);
     memory_region_add_subregion_overlap(get_system_memory(), 0x400ff000,
                                         &s->gpio_a, 1);
+    memory_region_init_io(&s->port_a, OBJECT(machine), &play_k66_port_a_ops,
+                          s, "play-k66.port-a", 0xa4);
+    memory_region_add_subregion_overlap(get_system_memory(), 0x40049000,
+                                        &s->port_a, 1);
     memory_region_init_io(&s->gpio_d, OBJECT(machine), &play_k66_gpio_d_ops,
                           s, "play-k66.gpio-d", 0x18);
     memory_region_add_subregion_overlap(get_system_memory(), 0x400ff0c0,

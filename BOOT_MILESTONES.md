@@ -165,8 +165,13 @@ The K66 model now supplies the main rotary encoder's pulled-up PTA12/PTA13
 quadrature inputs. Scrolling over the encoder in the graphic panel schedules
 four 50 ms phases in either direction. The extended `panel-input-smoke`
 observes the stock image reading both directional phase sequences through
-GPIOA PDIR. This proves the electrical input path, not yet a visible UI
-change or a complete detent decode. The RT Play and Play+ stock images use
+GPIOA PDIR. Stock disassembly at `0x7430` registers a change callback on
+both encoder pins; `0x74ac` compares the sampled history with `0x0309` and
+`0x0c09`, matching Moth's decoder. The Port A model now preserves PCR12/13,
+latches ISFR on both edges, and raises IRQ59. A trace shows the interrupt
+callback reading GPIOA with return address `0x74c5`. This proves the stock
+decoder is invoked, though an idle-screen turn still has no repeatably
+visible UI effect. The RT Play and Play+ stock images use
 the RT1062 ENC1 position counter at `0x403c8000`, matching Tracker CE's IMX
 encoder HAL. The emulator now exposes its 16-bit registers, snapshots the
 32-bit position on an UPOS read, and applies four counter pulses per graphic
@@ -174,7 +179,20 @@ panel wheel step. `panel-input-smoke` observes both stock images reading
 positions `+4` and `-4` from ENC1. The exact on-screen action remains to be
 identified.
 An exploratory before/after render with a populated card showed 53,370 RGB
-channel changes after one encoder step on each RT image. The same probe
-showed no frame change on K66, despite its GPIOA reads. The K66 stock path
-still needs tracing to determine whether it decodes PTA12/PTA13 directly or
-uses another peripheral.
+channel changes after one encoder step on each RT image. K66's idle screen
+showed no repeatable pixel change after one step; a control may need to be
+selected first.
+
+## FreePlay reference
+
+`../freeplay` includes a Unicorn virtual device, not only a patcher. Its
+`cfw/vdev/hle.py` has stock Play RT 1.6.0 and Play+ 1.3.0 profiles with
+matching input-listener slots for pad, button, knob, touch, and encoder.
+`docs/FIRMWARE_NOTES.md` records button IDs, the 15 knob labels, and menu
+layout. Its virtual device injects events at that listener and substitutes
+SD, USB, and LED functions, whereas this QEMU model exercises the stock
+peripheral drivers. It does not cover K66. Its `eve_render.py` is a useful
+graphics reference: on our fifth-swap captures it draws about 18,270 visible
+pixels versus about 17,490 from `eve_frame.py` on each board, with no unknown
+display-list opcode. The remaining difference is a rendering fidelity lead,
+not proof of a missing boot step.

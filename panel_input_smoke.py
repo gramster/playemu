@@ -128,6 +128,9 @@ def check(qemu, firmware, card, machine, out_dir):
                     else:
                         raise RuntimeError("K66 stock did not sample the encoder")
                     time.sleep(0.16)
+                if trace.read_text(errors="replace").count(
+                        "play-k66.port-a: encoder IRQ flags") < 4:
+                    raise RuntimeError("K66 encoder did not raise Port A IRQ59")
             else:
                 for direction, expected in (("wheel-up", "position 4"),
                                             ("wheel-down", "position -4")):

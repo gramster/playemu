@@ -54,11 +54,12 @@ contain custom-font glyphs and visible pixels on both sides of the panel.
 The generated `emulator/.build/frames/play-*-ui.ppm` files are headless
 previews; EVE effects and input are still incomplete.
 
-On RT Play and Play+, QEMU number keys `1` through `0` now enter the first ten
-left-keypad scancodes through the TCA8418 event FIFO and GPIO2 interrupt.
-`make -C emulator input-smoke` sends `sendkey 1` through the QEMU monitor and
-checks that both press and release reach stock firmware and produce another
-display swap. The K66 input route and a mapped graphic panel remain ahead.
+QEMU number keys `1` through `0` enter the first ten left-keypad scancodes.
+On K66, the TCA8418 event FIFO is read over I2C0 after a PORTE IRQ63; on RT
+Play and Play+, it is read over LPI2C1 after a GPIO2 IRQ83. `make -C emulator
+input-smoke` sends `sendkey 1` through the QEMU monitor and checks that press
+and release reach each stock firmware, cause another display swap, and do not
+request a reset. The full control map and graphic panel remain ahead.
 
 `make -C emulator card-smoke` attaches a generated blank 64 MiB card to each
 profile and checks stock SD commands. The QEMU card-backed controller is

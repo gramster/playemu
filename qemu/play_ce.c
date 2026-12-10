@@ -26,12 +26,23 @@
 
 typedef struct PlayK66I2CBus {
     MemoryRegion mr;
+    struct PlayK66Machine *machine;
     unsigned index;
     uint8_t regs[12];
     uint8_t status;
     unsigned tx_count;
     unsigned enable_count;
     unsigned status_read_count;
+    bool expect_address;
+    bool key_selected;
+    bool key_read;
+    bool key_expect_register;
+    bool key_dummy_read;
+    uint8_t key_ptr;
+    uint8_t key_regs[256];
+    uint8_t key_events[10];
+    unsigned key_head;
+    unsigned key_count;
 } PlayK66I2CBus;
 
 typedef struct PlayK66ADC {
@@ -69,6 +80,11 @@ typedef struct PlayK66Machine {
     PlayK66ADC adc[2];
     MemoryRegion spi2;
     MemoryRegion gpio_d;
+    MemoryRegion port_e;
+    MemoryRegion gpio_e;
+    uint8_t port_e_regs[0x100];
+    uint8_t gpio_e_regs[0x18];
+    QemuInputHandlerState *input_handler;
     PlaySDController sdhc;
     uint32_t spi2_regs[32];
     uint32_t spi2_rx;
@@ -540,6 +556,33 @@ static uint64_t play_k66_i2c_read(void *opaque, hwaddr offset,
     if (offset == 4 && !(bus->regs[2] & 0x10)) {
         /* In receive mode, reading D clocks the following byte. */
         bus->status |= 0x82;
+        if (bus->key_selected && bus->key_read) {
+            if (bus->key_dummy_read) {
+                bus->key_dummy_read = false;
+            } else if (bus->key_ptr == 3) { /* KEY_LCK_EC. */
+                if (!(bus->regs[2] & 0x20)) {
+                    bus->key_selected = false;
+                }
+                return (bus->key_regs[3] & 0xf0) | bus->key_count;
+            } else if (bus->key_ptr == 4 && bus->key_count) {
+                uint8_t event = bus->key_events[bus->key_head];
+                bus->key_head = (bus->key_head + 1) % 10;
+                bus->key_count--;
+                qemu_log_mask(LOG_UNIMP,
+                              "play-k66.i2c%u: keypad event %02x\n",
+                              bus->index, event);
+                if (!(bus->regs[2] & 0x20)) {
+                    bus->key_selected = false;
+                }
+                return event;
+            } else {
+                uint8_t byte = bus->key_regs[bus->key_ptr];
+                if (!(bus->regs[2] & 0x20)) {
+                    bus->key_selected = false;
+                }
+                return byte;
+            }
+        }
     }
     return bus->regs[offset];
 }
@@ -548,12 +591,24 @@ static void play_k66_i2c_write(void *opaque, hwaddr offset,
                                uint64_t value, unsigned size)
 {
     PlayK66I2CBus *bus = opaque;
+    uint8_t old_c1 = bus->regs[2];
 
     if (offset == 3) { /* W1C IICIF and ARBL. */
         bus->status &= ~(value & 0x12);
     } else {
         bus->regs[offset] = value;
         if (offset == 2) {
+            if ((value & 0x20) && (!(old_c1 & 0x20) ||
+                                   ((value & 0x04) && !(old_c1 & 0x04)))) {
+                bus->expect_address = true;
+            }
+            if (!(value & 0x20) && !bus->key_read) {
+                bus->key_selected = false;
+            }
+            if (bus->key_selected && bus->key_read &&
+                (old_c1 & 0x10) && !(value & 0x10)) {
+                bus->key_dummy_read = true;
+            }
             bus->status = (bus->status & ~0x20) |
                           ((value & 0x20) ? 0x20 : 0);
             if ((value & 0x80) && bus->enable_count++ < 4) {
@@ -561,6 +616,28 @@ static void play_k66_i2c_write(void *opaque, hwaddr offset,
                               bus->index);
             }
         } else if (offset == 4) {
+            if (bus->expect_address) {
+                bus->expect_address = false;
+                bus->key_selected = (value >> 1) == 0x34;
+                bus->key_read = value & 1;
+                if (bus->key_selected && !bus->key_read) {
+                    bus->key_expect_register = true;
+                }
+            } else if (bus->key_selected && !bus->key_read) {
+                if (bus->key_expect_register) {
+                    bus->key_ptr = value;
+                    bus->key_expect_register = false;
+                } else if (bus->key_ptr == 2) { /* INT_STAT is W1C. */
+                    bus->key_regs[2] &= ~value;
+                    if (!bus->key_count) {
+                        unsigned pin = 26 + (bus->index == 2);
+                        bus->machine->gpio_e_regs[0x10 + pin / 8] |=
+                            1u << (pin % 8);
+                    }
+                } else {
+                    bus->key_regs[bus->key_ptr] = value;
+                }
+            }
             bus->status |= 0x82; /* TCF, IICIF; slave ACK. */
             if (bus->tx_count++ < 32) {
                 qemu_log_mask(LOG_UNIMP, "play-k66.i2c%u: D <- 0x%02x\n",
@@ -920,6 +997,115 @@ static const MemoryRegionOps play_k66_gpio_d_ops = {
     .valid.max_access_size = 4,
 };
 
+static uint64_t play_k66_port_e_read(void *opaque, hwaddr offset,
+                                     unsigned size)
+{
+    PlayK66Machine *s = opaque;
+    uint64_t value = 0;
+
+    for (unsigned i = 0; i < size; i++) {
+        value |= (uint64_t)s->port_e_regs[offset + i] << (8 * i);
+    }
+    return value;
+}
+
+static void play_k66_port_e_write(void *opaque, hwaddr offset,
+                                  uint64_t value, unsigned size)
+{
+    PlayK66Machine *s = opaque;
+
+    for (unsigned i = 0; i < size; i++) {
+        uint8_t *reg = &s->port_e_regs[offset + i];
+        uint8_t byte = value >> (8 * i);
+        *reg = offset + i >= 0xa0 && offset + i < 0xa4 ?
+               *reg & ~byte : byte; /* ISFR W1C. */
+    }
+}
+
+static const MemoryRegionOps play_k66_port_e_ops = {
+    .read = play_k66_port_e_read,
+    .write = play_k66_port_e_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+};
+
+static uint64_t play_k66_gpio_e_read(void *opaque, hwaddr offset,
+                                     unsigned size)
+{
+    PlayK66Machine *s = opaque;
+    uint64_t value = 0;
+
+    for (unsigned i = 0; i < size; i++) {
+        value |= (uint64_t)s->gpio_e_regs[offset + i] << (8 * i);
+    }
+    return value;
+}
+
+static void play_k66_gpio_e_write(void *opaque, hwaddr offset,
+                                  uint64_t value, unsigned size)
+{
+    PlayK66Machine *s = opaque;
+
+    for (unsigned i = 0; i < size; i++) {
+        if (offset + i < 0x10 || offset + i >= 0x14) {
+            s->gpio_e_regs[offset + i] = value >> (8 * i);
+        }
+    }
+}
+
+static const MemoryRegionOps play_k66_gpio_e_ops = {
+    .read = play_k66_gpio_e_read,
+    .write = play_k66_gpio_e_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+};
+
+static void play_k66_key_event(PlayK66Machine *s, unsigned bus_index,
+                               uint8_t event)
+{
+    PlayK66I2CBus *bus = &s->i2c[bus_index];
+    unsigned pin = 26 + bus_index;
+
+    if (bus->key_count == 10) {
+        return;
+    }
+    bus->key_events[(bus->key_head + bus->key_count) % 10] = event;
+    bus->key_count++;
+    bus->key_regs[2] |= 1;
+    s->port_e_regs[0xa0 + pin / 8] |= 1u << (pin % 8);
+    s->gpio_e_regs[0x10 + pin / 8] &= ~(1u << (pin % 8));
+    qemu_irq_pulse(qdev_get_gpio_in(DEVICE(&s->armv7m), 63));
+}
+
+static void play_k66_input_event(DeviceState *dev, QemuConsole *src,
+                                 InputEvent *event)
+{
+    PlayK66Machine *s = PLAY_K66_MACHINE(OBJECT(dev)->parent);
+
+    if (event->type == INPUT_EVENT_KIND_KEY) {
+        InputKeyEvent *key = event->u.key.data;
+        int qcode = qemu_input_key_value_to_qcode(key->key);
+        unsigned code;
+
+        if (qcode >= Q_KEY_CODE_1 && qcode <= Q_KEY_CODE_9) {
+            code = qcode - Q_KEY_CODE_1 + 1;
+        } else if (qcode == Q_KEY_CODE_0) {
+            code = 10;
+        } else {
+            return;
+        }
+        play_k66_key_event(s, 0, code | (key->down ? 0x80 : 0));
+    }
+}
+
+static const QemuInputHandler play_k66_input_handler = {
+    .name = "Play K66 keypad",
+    .mask = INPUT_EVENT_MASK_KEY,
+    .event = play_k66_input_event,
+};
+
 static uint64_t play_sd_read(void *opaque, hwaddr offset, unsigned size)
 {
     PlaySDController *sd = opaque;
@@ -1107,6 +1293,15 @@ static void play_k66_init(MachineState *machine)
                           s, "play-k66.gpio-d", 0x18);
     memory_region_add_subregion_overlap(get_system_memory(), 0x400ff0c0,
                                         &s->gpio_d, 1);
+    memory_region_init_io(&s->port_e, OBJECT(machine), &play_k66_port_e_ops,
+                          s, "play-k66.port-e", sizeof(s->port_e_regs));
+    memory_region_add_subregion_overlap(get_system_memory(), 0x4004d000,
+                                        &s->port_e, 1);
+    s->gpio_e_regs[0x13] = 0x0c; /* TCA8418 INT# pins 26/27 idle high. */
+    memory_region_init_io(&s->gpio_e, OBJECT(machine), &play_k66_gpio_e_ops,
+                          s, "play-k66.gpio-e", sizeof(s->gpio_e_regs));
+    memory_region_add_subregion_overlap(get_system_memory(), 0x400ff100,
+                                        &s->gpio_e, 1);
     play_sd_controller_init(machine, &s->sdhc, TYPE_FSL_ESDHC_LE,
                             0x400b1000, qdev_get_gpio_in(core, 81), true);
     memory_region_init_io(&s->mcg, OBJECT(machine), &play_k66_mcg_ops,
@@ -1127,6 +1322,7 @@ static void play_k66_init(MachineState *machine)
                                         &s->ftfe, 1);
     for (unsigned i = 0; i < 2; i++) {
         PlayK66I2CBus *bus = &s->i2c[i];
+        bus->machine = s;
         bus->index = i ? 2 : 0;
         bus->status = 0x80; /* S.TCF resets with no transfer in progress. */
         memory_region_init_io(&bus->mr, OBJECT(machine), &play_k66_i2c_ops,
@@ -1146,6 +1342,8 @@ static void play_k66_init(MachineState *machine)
                                             &adc->mr, 1);
     }
     armv7m_load_kernel(s->armv7m.cpu, machine->kernel_filename, 0, 2 * MiB);
+    s->input_handler = qemu_input_handler_register(core, &play_k66_input_handler);
+    qemu_input_handler_activate(s->input_handler);
 }
 
 static uint64_t play_rt_osc_read(void *opaque, hwaddr offset, unsigned size)

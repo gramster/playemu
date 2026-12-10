@@ -43,6 +43,11 @@ checkpoints; I2C target register contents,
 audio samples, ADC values, EVE text rendering and pixels, and SD card contents
 remain incomplete. The command interpreter skips `CMD_SETBITMAP` side effects
 and `CMD_TEXT` drawing, so these frames cannot yet be rendered faithfully.
+`make -C emulator frames` captures EVE RAM_G and RAM_DL at the second swap,
+renders the observed L8 bitmap path, and verifies identical nonblack
+320×240 pixels on all three stock images. The common pixel SHA-256 is
+`88c5be96f76f7c05db02d75817e4617500b52b87d35ab995e5d5bc807fcec169`.
+The result is the centered Polyend startup bitmap without version text.
 
 The `play-rt` and `play-plus` QEMU machines execute their own stock reset
 vectors and watchdog unlocks. Play+ copies a nonempty section into ITCM at

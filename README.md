@@ -39,6 +39,14 @@ and a second display swap through the FT81x command FIFO. No usable stock UI
 has been rendered yet. Screen pixels are not rendered by QEMU, and the K66 SDHC currently
 reports a stable clock with no card inserted.
 
+`make -C emulator frames` captures the second EVE swap from each stock image
+and writes `emulator/.build/frames/play-*.ppm`. Its headless renderer handles
+the observed bitmap and clear instructions. All three frames currently show
+the same centered Polyend startup bitmap. FT81x coprocessor text, later
+display lists, and live panel input are still missing from these images.
+The binary `*.swap2.peve` files beside the PPMs contain the 1 MiB EVE RAM_G
+and 8 KiB RAM_DL snapshot for further renderer work.
+
 The `play-k66` skeleton maps 2 MiB flash, 64 KiB lower SRAM, 192 KiB upper
 SRAM, 32 MiB external SDRAM, and the K66 peripheral window. The RT machines
 map FlexSPI flash, ITCM, DTCM, OCRAM, and two 16 MiB SDRAM windows. Play+ also

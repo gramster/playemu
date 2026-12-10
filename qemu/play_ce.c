@@ -188,6 +188,35 @@ static uint32_t play_eve_cmd_word(const uint8_t *mem, uint16_t pos)
            ((uint32_t)mem[addr + 3] << 24);
 }
 
+static void play_eve_snapshot(const uint8_t *mem, uint16_t dl_bytes,
+                              unsigned swap)
+{
+    const char *prefix = getenv("PLAY_EVE_SNAPSHOT");
+    g_autofree char *path = NULL;
+    FILE *file;
+    uint8_t size[4];
+
+    if (!prefix || !*prefix || swap != 2) {
+        return;
+    }
+    path = g_strdup_printf("%s.swap%u.peve", prefix, swap);
+    file = fopen(path, "wb");
+    if (!file) {
+        qemu_log_mask(LOG_UNIMP, "play.eve: cannot write snapshot %s\n", path);
+        return;
+    }
+    for (unsigned i = 0; i < 4; i++) {
+        size[i] = dl_bytes >> (8 * i);
+    }
+    if (fwrite("PEVE0001", 1, 8, file) != 8 ||
+        fwrite(size, 1, sizeof(size), file) != sizeof(size) ||
+        fwrite(mem, 1, 1 * MiB, file) != 1 * MiB ||
+        fwrite(mem + 0x300000, 1, 8 * KiB, file) != 8 * KiB) {
+        qemu_log_mask(LOG_UNIMP, "play.eve: incomplete snapshot %s\n", path);
+    }
+    fclose(file);
+}
+
 static void play_eve_process_cmd(uint8_t *mem, uint16_t *read_pos,
                                  uint16_t write_pos, uint16_t *dl_offset,
                                  unsigned *swaps, const char *name)
@@ -201,6 +230,7 @@ static void play_eve_process_cmd(uint8_t *mem, uint16_t *read_pos,
             *dl_offset = 0;
         } else if (word == 0xffffff01) { /* CMD_SWAP */
             (*swaps)++;
+            play_eve_snapshot(mem, *dl_offset, *swaps);
             qemu_log_mask(LOG_UNIMP,
                           "%s: display swap %u (CMD_SWAP, DL bytes %u)\n",
                           name, *swaps, *dl_offset);

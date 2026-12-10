@@ -3,7 +3,7 @@ QEMU := .qemu-src
 QEMU_BINARY := $(QEMU)/build/qemu-system-arm
 FIRMWARE := .build/firmware
 
-.PHONY: setup build fixtures smoke
+.PHONY: setup build fixtures smoke frames
 
 setup:
 	./setup-qemu.sh
@@ -22,3 +22,7 @@ smoke: fixtures
 	@$(PYTHON) smoke.py --qemu $(QEMU_BINARY) --machine play-k66 --firmware $(FIRMWARE)/play-k66.bin
 	@$(PYTHON) smoke.py --qemu $(QEMU_BINARY) --machine play-rt --firmware $(FIRMWARE)/play-rt.bin
 	@$(PYTHON) smoke.py --qemu $(QEMU_BINARY) --machine play-plus --firmware $(FIRMWARE)/play-plus.bin
+
+frames: fixtures
+	@test -x $(QEMU_BINARY) || { echo 'Build QEMU first: make -C emulator build' >&2; exit 1; }
+	@$(PYTHON) frame_smoke.py --qemu $(QEMU_BINARY) --firmware-dir $(FIRMWARE) --out-dir .build/frames

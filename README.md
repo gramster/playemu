@@ -35,15 +35,16 @@ FT81x ID over SPI2; RT Play and Play+ initialize their codec
 and keypad buses, read FT81x ID `0x7c`, and submit a first display swap. K66
 also submits its first display swap. The
 first lists clear the panel to black, then all three submit drawing commands
-and a second display swap through the FT81x command FIFO. No usable stock UI
-has been rendered yet. Screen pixels are not rendered by QEMU, and the K66 SDHC currently
-reports a stable clock with no card inserted.
+and a second display swap through the FT81x command FIFO. With an attached
+FAT32 card, all three build main-screen display lists and issue menu labels.
+The QEMU display remains headless and its renderer is incomplete.
 
 `make -C emulator frames` captures the second EVE swap from each stock image
 and writes `emulator/.build/frames/play-*.ppm`. Its headless renderer handles
-the observed bitmap and clear instructions. All three frames currently show
-the same centered Polyend startup bitmap. FT81x coprocessor text, later
-display lists, and live panel input are still missing from these images.
+the observed bitmap, custom-font text, lines, rectangles, and clear
+instructions. All three second frames show the same centered Polyend startup
+bitmap. Later swaps can contain stock menu text, but full EVE graphics and
+live panel input remain incomplete.
 The binary `*.swap2.peve` files beside the PPMs contain the 1 MiB EVE RAM_G
 and 8 KiB RAM_DL snapshot for further renderer work.
 

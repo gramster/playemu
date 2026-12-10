@@ -2,9 +2,10 @@
 
 This directory contains a QEMU machine for the Play family. It boots Arm
 firmware bytes; it is separate from Moth's host-compiled `play-sim` UI simulator.
-The first machine is `play-k66`, a minimal Cortex-M4F/CPU-and-memory skeleton.
-Its peripheral window currently logs unimplemented accesses. It is **not** a
-claim that stock firmware reaches the UI, nor a hardware validation.
+The machines are `play-k66` (Cortex-M4F) and `play-rt`/`play-plus`
+(Cortex-M7), each with a minimal CPU, memory map, and early peripheral model.
+Unmodeled accesses are logged. The current smoke checkpoints do **not** show
+that stock firmware reaches the UI or validate physical hardware.
 
 ## Set up on the repository volume
 
@@ -28,14 +29,16 @@ copy is local to this repo and does not alter Delugemu.
 `fixtures` checks the exact SHA-256 of each user-provided stock PPF, splits the
 original Play's two Intel HEX streams, and emits flat local binaries plus a
 manifest into `.build/firmware/`. Firmware bytes are never tracked. `smoke`
-checks that stock K66 reset executes its watchdog unlock and reaches the first
-MCG clock-status poll. It stops there because MCG is not modeled yet.
+checks all three stock reset paths: K66 reaches the MCG status poll, while RT
+Play and Play+ reach LPI2C1 initialization after clock, SEMC, DCDC, and USDHC
+setup. It stops at those early checkpoints.
 
 The `play-k66` skeleton maps 2 MiB flash, 64 KiB lower SRAM, 192 KiB upper
-SRAM, 32 MiB external SDRAM, and the K66 peripheral window. These are candidate
-addresses from the stock and Moth SDK analyses. The early MMIO trace determines
-which real peripheral behavior to add next. Subsequent epic tasks add i.MX RT
-Play/Play+ machines, EVE, controls, SD, audio, MIDI and Moth images.
+SRAM, 32 MiB external SDRAM, and the K66 peripheral window. The RT machines
+map FlexSPI flash, ITCM, DTCM, OCRAM, and two 16 MiB SDRAM windows. Play+ also
+copies code into ITCM during startup. These are candidate addresses from the
+stock and Moth SDK analyses. Subsequent epic tasks add EVE, controls, SD
+transactions, audio, MIDI and Moth images.
 
 The pinned QEMU commit is `6e9a825c1d4e7b62d072e99a89ecd1a74c7f0d55`.
 The emulator's machine source is GPL-2.0-or-later because it links into QEMU.

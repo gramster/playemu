@@ -13,7 +13,7 @@ The generated `.build/firmware/manifest.json` also records the exact source
 and extracted-image hashes. `make -C emulator fixtures` regenerates and
 validates it from locally supplied update files.
 
-## Observed K66 milestone
+## Observed milestones
 
 The `play-k66` QEMU skeleton executes the stock reset vector. The first
 deterministic trace includes writes of `0xc520` and `0xd928` to WDOG unlock at
@@ -21,13 +21,22 @@ deterministic trace includes writes of `0xc520` and `0xd928` to WDOG unlock at
 `0x40064006`. `make -C emulator smoke` checks those markers and terminates at
 the first MCG read. It does not yet establish that clock setup completes.
 
+The `play-rt` and `play-plus` QEMU machines execute their own stock reset
+vectors and watchdog unlocks. Play+ copies a nonempty section into ITCM at
+`0x00000008`; the machine keeps only the first eight reset vector bytes aliased
+to FlexSPI so that copy targets RAM. Both images pass XTALOSC24M, ARM/system/USB
+PLL, SEMC command and reset, DCDC ready, USDHC clock stable, and DWT delay
+checks in the current early peripheral model. They reach LPI2C1 master status
+at `0x403f0014`. The I2C bus and attached devices are not yet modeled, so
+this is an early boot checkpoint rather than a running UI.
+
 ## Next checkpoints
 
 1. Model enough K66 MCG/oscillator behavior to complete the status poll.
 2. Record the next stable peripheral checkpoint, then drive the K66 image to
    display initialization and its first EVE swap.
-3. Add the RT and Play+ QEMU machines and record the equivalent reset,
-   peripheral, and first display checkpoints for each image.
+3. Model RT/Play+ I2C devices, SD transactions, EVE display, and control
+   inputs; record the first display swap for each image.
 4. Once the panel devices exist, use the same display and LED state as the
    graphic skin and headless screenshot path.
 

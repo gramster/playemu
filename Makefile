@@ -17,4 +17,8 @@ fixtures:
 smoke: fixtures
 	@test -x $(QEMU_BINARY) || { echo 'Build QEMU first: make -C emulator build' >&2; exit 1; }
 	@$(QEMU_BINARY) -machine help | rg -q '^play-k66 ' || { echo 'play-k66 machine is missing' >&2; exit 1; }
-	@$(PYTHON) smoke.py --qemu $(QEMU_BINARY) --firmware $(FIRMWARE)/play-k66.bin
+	@$(QEMU_BINARY) -machine help | rg -q '^play-rt ' || { echo 'play-rt machine is missing' >&2; exit 1; }
+	@$(QEMU_BINARY) -machine help | rg -q '^play-plus ' || { echo 'play-plus machine is missing' >&2; exit 1; }
+	@$(PYTHON) smoke.py --qemu $(QEMU_BINARY) --machine play-k66 --firmware $(FIRMWARE)/play-k66.bin
+	@$(PYTHON) smoke.py --qemu $(QEMU_BINARY) --machine play-rt --firmware $(FIRMWARE)/play-rt.bin
+	@$(PYTHON) smoke.py --qemu $(QEMU_BINARY) --machine play-plus --firmware $(FIRMWARE)/play-plus.bin

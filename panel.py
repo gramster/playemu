@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import threading
 import zlib
@@ -100,6 +101,9 @@ class Panel:
         self.led_mtime = 0
         self.qmp_errors: list[str] = []
         self.closed = False
+        self.midi_proc = None
+        self.midi_stderr = None
+        self.midi_pipes = ()
         self.root = tk.Tk()
         screen_width = self.root.winfo_screenwidth()
         screen_height = self.root.winfo_screenheight()
@@ -147,6 +151,18 @@ class Panel:
         cmd = [str(args.qemu), "-M", machine_spec, "-nographic", "-qmp",
                "stdio", "-serial", "none", "-kernel", str(args.firmware),
                "-drive", f"if=sd,format=raw,file={args.card},snapshot=on"]
+        if args.usb_midi:
+            midi_prefix = args.out_dir / f"{args.machine}.usb-midi"
+            self.midi_pipes = (Path(f"{midi_prefix}.in"),
+                               Path(f"{midi_prefix}.out"))
+            for pipe in self.midi_pipes:
+                pipe.unlink(missing_ok=True)
+                os.mkfifo(pipe)
+            self.midi_stderr = (args.out_dir / f"{args.machine}.midi.stderr").open("w")
+            self.midi_proc = subprocess.Popen(
+                [str(args.midi_bridge), str(midi_prefix),
+                 f"Play CE {args.machine}"], stderr=self.midi_stderr)
+            cmd += ["-serial", f"pipe:{midi_prefix}"]
         if audiodev:
             cmd += ["-audiodev", audiodev]
         self.stderr = (args.out_dir / f"{args.machine}.stderr").open("w")
@@ -253,6 +269,9 @@ class Panel:
         if self.proc.poll() is not None:
             self.root.title(f"Play emulator exited ({self.proc.returncode})")
             return
+        if self.midi_proc is not None and self.midi_proc.poll() is not None:
+            error_log = self.args.out_dir / f"{self.args.machine}.midi.stderr"
+            self.root.title(f"CoreMIDI bridge exited: {error_log.read_text().strip()}")
         redraw = False
         while self.next_swap <= 32:
             numbered = Path(f"{self.prefix}.swap{self.next_swap}.peve")
@@ -300,6 +319,12 @@ class Panel:
                 self.proc.kill()
                 self.proc.wait()
         self.stderr.close()
+        if self.midi_proc is not None:
+            self.midi_proc.terminate()
+            self.midi_proc.wait(timeout=3)
+            self.midi_stderr.close()
+            for pipe in self.midi_pipes:
+                pipe.unlink(missing_ok=True)
         self.root.destroy()
 
 
@@ -310,6 +335,10 @@ def main() -> None:
     parser.add_argument("--firmware", type=Path)
     parser.add_argument("--card", type=Path)
     parser.add_argument("--out-dir", type=Path, default=Path(".build/panel"))
+    parser.add_argument("--usb-midi", action="store_true",
+                        help="expose virtual macOS CoreMIDI input/output ports")
+    parser.add_argument("--midi-bridge", type=Path,
+                        default=Path(".build/usb_midi_coremidi"))
     audio = parser.add_mutually_exclusive_group()
     audio.add_argument("--audio", action="store_true",
                        help="play stock audio through macOS CoreAudio")
@@ -330,6 +359,8 @@ def main() -> None:
     for path in (args.qemu, args.firmware, args.card):
         if not path.exists():
             parser.error(f"missing {path}; build QEMU and run make fat32-smoke")
+    if args.usb_midi and not args.midi_bridge.exists():
+        parser.error("missing CoreMIDI bridge; run make midi-bridge")
     panel = Panel(args)
     try:
         panel.root.mainloop()

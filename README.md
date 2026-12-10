@@ -127,6 +127,12 @@ USB1 queue heads and IRQ113. K66's stock configuration descriptor places MIDI
 OUT on endpoint 5 and MIDI IN on endpoint 4. The RT boards use endpoint 1.
 The second serial pipe carries raw four-byte USB MIDI event packets in both
 directions; for example, `-serial none -serial pipe:/path/to/usb-midi`.
+On macOS, `make -C emulator midi-bridge` builds a small CoreMIDI bridge.
+Launch the graphic panel with `--usb-midi` to expose virtual CoreMIDI input
+and output ports named `Play CE <machine>`; desktop MIDI apps can then send
+notes to the stock firmware and receive its USB MIDI output. Run
+`make -C emulator midi-bridge-smoke` to check note and SysEx traffic in both
+directions through the bridge. The ports exist while the panel is open.
 `make -C emulator usb-midi-loopback-smoke` also builds the Play+ USB loopback
 app with the repo-local Arm toolchain and checks that note on/off packets return
 byte for byte through USB IN. With `../moth-sdk` available,

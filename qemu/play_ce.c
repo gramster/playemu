@@ -46,6 +46,7 @@ typedef struct PlaySDController {
     uint32_t no_card_regs[64];
     unsigned no_card_commands;
     uint32_t guest_sysctl;
+    uint32_t guest_wml;
     bool is_k66;
     bool clock_logged;
 } PlaySDController;
@@ -838,6 +839,8 @@ static uint64_t play_sd_read(void *opaque, hwaddr offset, unsigned size)
         }
     } else if (offset == 0x2c) {
         value = sd->guest_sysctl;
+    } else if (offset == 0x44) {
+        value = sd->guest_wml;
     }
     return value;
 }
@@ -875,6 +878,8 @@ static void play_sd_write(void *opaque, hwaddr offset,
         if (!(value & 0x07000000u)) {
             translated |= 0x5; /* QEMU needs its internal/output clock bits. */
         }
+    } else if (offset == 0x44) {
+        sd->guest_wml = value;
     }
     memory_region_dispatch_write(mr, offset, translated,
                                  size_memop(size) | MO_LE,
@@ -900,6 +905,7 @@ static void play_sd_controller_init(MachineState *machine,
     SysBusDevice *sysbus;
 
     sd->is_k66 = is_k66;
+    sd->guest_wml = 0x00800080; /* Nonzero PIO watermarks for stock reads. */
     memory_region_init_io(&sd->mr, OBJECT(machine), &play_sd_ops,
                           sd, "play.sd", 0x100);
     memory_region_add_subregion_overlap(get_system_memory(), base,

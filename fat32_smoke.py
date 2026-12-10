@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+"""Verify stock K66 mounts a FAT32 card and creates its root folders."""
+
+import argparse
+import subprocess
+import time
+from pathlib import Path
+
+from make_test_sd import FAT_COUNT, PARTITION_START, RESERVED, SECTOR, create, fat_sectors
+
+
+EXPECTED = {b"FIRMWARE   ", b"SAMPLES    ", b"PROJECTS   "}
+
+
+def root_names(image: Path) -> set[bytes]:
+    fat_size, _ = fat_sectors()
+    first_root_sector = PARTITION_START + RESERVED + FAT_COUNT * fat_size
+    with image.open("rb") as file:
+        file.seek(first_root_sector * SECTOR)
+        root = file.read(SECTOR)
+    return {
+        root[offset:offset + 11]
+        for offset in range(0, SECTOR, 32)
+        if root[offset] not in (0, 0xe5) and root[offset + 11] != 0x0f
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--qemu", type=Path, required=True)
+    parser.add_argument("--firmware", type=Path, required=True)
+    parser.add_argument("--out-dir", type=Path, required=True)
+    args = parser.parse_args()
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    image = args.out_dir / "k66-stock-fat32.img"
+    create(image)
+    cmd = [str(args.qemu), "-M", "play-k66", "-nographic", "-monitor", "none",
+           "-serial", "none", "-kernel", str(args.firmware), "-drive",
+           f"if=sd,format=raw,file={image}"]
+    with (args.out_dir / "k66-stock-fat32.log").open("w") as log:
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=log)
+        try:
+            deadline = time.monotonic() + 45
+            while time.monotonic() < deadline and proc.poll() is None:
+                if EXPECTED <= root_names(image):
+                    break
+                time.sleep(0.2)
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+    names = root_names(image)
+    if not EXPECTED <= names:
+        raise RuntimeError(f"stock K66 did not create FAT32 folders: {names}")
+    print("Stock K66 mounted FAT32 and created FIRMWARE, SAMPLES, PROJECTS")
+
+
+if __name__ == "__main__":
+    main()

@@ -69,15 +69,20 @@ retains its verified no-card register path and selects QEMU's card-backed
 controller when `-drive if=sd` is supplied. Its adapter supplies the NXP
 clock-stable status, maps the clock enable, and connects K66 IRQ81 or RT
 USDHC1 IRQ110. `make -C emulator card-smoke` gives each board a blank 64 MiB
-card: K66 sends CMD0, CMD8, CMD55/ACMD41, CMD2, CMD3, CMD9, CMD7, then
-CMD55/ACMD51; RT Play and Play+ send CMD0 and CMD7. K66 then waits for
-ACMD51's data phase and retries initialization. These are command checkpoints,
-not a mounted card. The QEMU controller still needs Play-specific data and
-interrupt sequencing before stock storage can complete.
+card: K66 sends CMD0, CMD8, CMD55/ACMD41, CMD2, CMD3, CMD9, CMD7,
+CMD55/ACMD51, CMD6, CMD16, and CMD17; RT Play and Play+ send CMD0 and CMD7.
+The adapter returns a nonzero PIO watermark where QEMU's eSDHC model reports
+zero; Tracker CE's K66 SD driver uses that register to decide how many words
+to read from the data port. `make -C emulator fat32-smoke` then gives
+K66 a fresh, writable 64 MiB MBR/FAT32 image and verifies that stock firmware
+creates `FIRMWARE`, `SAMPLES`, and `PROJECTS` in the root directory. K66 has
+therefore mounted and written to emulated media. The RT boards still need
+card-backed initialization and mount checks.
 
 ## Next checkpoints
 
-1. Model SD transactions on all boards, beginning with K66's SDHC poll.
+1. Complete card-backed SD initialization and FAT32 mount on RT Play and Play+;
+   check sustained K66 reads and writes beyond folder creation.
 2. Complete the EVE command interpreter, verify display lists, and render a
    headless frame for each board.
 3. Model live control inputs and subsequent UI frames.

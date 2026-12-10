@@ -39,3 +39,8 @@ Play/Play+ machines, EVE, controls, SD, audio, MIDI and Moth images.
 
 The pinned QEMU commit is `6e9a825c1d4e7b62d072e99a89ecd1a74c7f0d55`.
 The emulator's machine source is GPL-2.0-or-later because it links into QEMU.
+
+See [BOOT_MILESTONES.md](BOOT_MILESTONES.md) for the observed reset trace and
+the next stock firmware checkpoints. An interactive Play graphic skin is a
+later epic task, after the panel input, display, and LED devices exist. It can
+then render the same device state used by headless runs.

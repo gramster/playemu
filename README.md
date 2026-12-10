@@ -29,9 +29,10 @@ copy is local to this repo and does not alter Delugemu.
 `fixtures` checks the exact SHA-256 of each user-provided stock PPF, splits the
 original Play's two Intel HEX streams, and emits flat local binaries plus a
 manifest into `.build/firmware/`. Firmware bytes are never tracked. `smoke`
-checks all three stock reset paths: K66 reaches the MCG status poll, while RT
-Play and Play+ reach LPI2C1 initialization after clock, SEMC, DCDC, and USDHC
-setup. It stops at those early checkpoints.
+checks all three stock reset paths: K66 reaches I2C0 initialization after
+MCG/SMC and flash-controller setup, while RT Play and Play+ reach LPI2C1
+initialization after clock, SEMC, DCDC, and USDHC setup. It stops at those
+early checkpoints.
 
 The `play-k66` skeleton maps 2 MiB flash, 64 KiB lower SRAM, 192 KiB upper
 SRAM, 32 MiB external SDRAM, and the K66 peripheral window. The RT machines

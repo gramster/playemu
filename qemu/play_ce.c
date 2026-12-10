@@ -24,6 +24,13 @@ typedef struct PlayK66Machine {
     MemoryRegion sram_l;
     MemoryRegion sram_u;
     MemoryRegion sdram;
+    MemoryRegion mcg;
+    MemoryRegion osc;
+    MemoryRegion smc;
+    MemoryRegion ftfe;
+    uint8_t mcg_regs[8];
+    uint8_t osc_regs[4];
+    uint8_t smc_regs[4];
 } PlayK66Machine;
 
 typedef struct PlayRTMachine {
@@ -62,6 +69,105 @@ static void play_ram(MemoryRegion *region, const char *name,
     memory_region_add_subregion(get_system_memory(), base, region);
 }
 
+static uint64_t play_k66_mcg_read(void *opaque, hwaddr offset, unsigned size)
+{
+    PlayK66Machine *s = opaque;
+
+    if (offset == 6) {
+        uint8_t status = 0x02; /* OSCINIT0 */
+        uint8_t clks = (s->mcg_regs[0] >> 6) & 3;
+
+        status |= clks == 2 ? 0x08 :
+                  (s->mcg_regs[5] & 0x40 ? 0x0c : 0x00);
+        if (s->mcg_regs[5] & 0x40) {
+            status |= 0x60; /* PLLST and LOCK0 */
+        }
+        return status;
+    }
+    return s->mcg_regs[offset];
+}
+
+static void play_k66_mcg_write(void *opaque, hwaddr offset,
+                               uint64_t value, unsigned size)
+{
+    PlayK66Machine *s = opaque;
+    if (offset != 6) {
+        s->mcg_regs[offset] = value;
+    }
+}
+
+static const MemoryRegionOps play_k66_mcg_ops = {
+    .read = play_k66_mcg_read,
+    .write = play_k66_mcg_write,
+    .endianness = DEVICE_NATIVE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 1,
+};
+
+static uint64_t play_k66_osc_read(void *opaque, hwaddr offset, unsigned size)
+{
+    PlayK66Machine *s = opaque;
+    return s->osc_regs[offset];
+}
+
+static void play_k66_osc_write(void *opaque, hwaddr offset,
+                               uint64_t value, unsigned size)
+{
+    PlayK66Machine *s = opaque;
+    s->osc_regs[offset] = value;
+}
+
+static const MemoryRegionOps play_k66_osc_ops = {
+    .read = play_k66_osc_read,
+    .write = play_k66_osc_write,
+    .endianness = DEVICE_NATIVE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 1,
+};
+
+static uint64_t play_k66_smc_read(void *opaque, hwaddr offset, unsigned size)
+{
+    PlayK66Machine *s = opaque;
+    if (offset == 3) {
+        return (s->smc_regs[1] & 0x60) == 0x60 ? 0x80 : 0x01;
+    }
+    return s->smc_regs[offset];
+}
+
+static void play_k66_smc_write(void *opaque, hwaddr offset,
+                               uint64_t value, unsigned size)
+{
+    PlayK66Machine *s = opaque;
+    s->smc_regs[offset] = value;
+}
+
+static const MemoryRegionOps play_k66_smc_ops = {
+    .read = play_k66_smc_read,
+    .write = play_k66_smc_write,
+    .endianness = DEVICE_NATIVE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 1,
+};
+
+static uint64_t play_k66_ftfe_read(void *opaque, hwaddr offset,
+                                    unsigned size)
+{
+    return 0x80; /* FSTAT.CCIF: flash controller idle. */
+}
+
+static void play_k66_ftfe_write(void *opaque, hwaddr offset,
+                                 uint64_t value, unsigned size)
+{
+}
+
+static const MemoryRegionOps play_k66_ftfe_ops = {
+    .read = play_k66_ftfe_read,
+    .write = play_k66_ftfe_write,
+    .endianness = DEVICE_NATIVE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 1,
+};
+
 static void play_k66_init(MachineState *machine)
 {
     PlayK66Machine *s = PLAY_K66_MACHINE(machine);
@@ -89,6 +195,22 @@ static void play_k66_init(MachineState *machine)
     sysbus_realize(SYS_BUS_DEVICE(core), &error_fatal);
 
     create_unimplemented_device("play-k66.peripherals", 0x40000000, 0x01000000);
+    memory_region_init_io(&s->mcg, OBJECT(machine), &play_k66_mcg_ops,
+                          s, "play-k66.mcg", 8);
+    memory_region_add_subregion_overlap(get_system_memory(), 0x40064000,
+                                        &s->mcg, 1);
+    memory_region_init_io(&s->osc, OBJECT(machine), &play_k66_osc_ops,
+                          s, "play-k66.osc", 4);
+    memory_region_add_subregion_overlap(get_system_memory(), 0x40065000,
+                                        &s->osc, 1);
+    memory_region_init_io(&s->smc, OBJECT(machine), &play_k66_smc_ops,
+                          s, "play-k66.smc", 4);
+    memory_region_add_subregion_overlap(get_system_memory(), 0x4007e000,
+                                        &s->smc, 1);
+    memory_region_init_io(&s->ftfe, OBJECT(machine), &play_k66_ftfe_ops,
+                          s, "play-k66.ftfe", 1);
+    memory_region_add_subregion_overlap(get_system_memory(), 0x40020000,
+                                        &s->ftfe, 1);
     armv7m_load_kernel(s->armv7m.cpu, machine->kernel_filename, 0, 2 * MiB);
 }
 

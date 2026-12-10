@@ -29,42 +29,101 @@ def render(ram_g: bytes, dl: list[int]) -> bytes:
     handles = [dict(source=0, fmt=0, stride=0, height=0, width=0) for _ in range(32)]
     handle = 0
     primitive = 0
+    previous = None
     frac = 4
+    line_width = 1
+    scissor = (0, 0, WIDTH, HEIGHT)
     clear = (0, 0, 0)
     tint = (255, 255, 255)
+
+    def plot(x: int, y: int) -> None:
+        sx, sy, sw, sh = scissor
+        if 0 <= x < WIDTH and 0 <= y < HEIGHT and sx <= x < sx + sw and sy <= y < sy + sh:
+            dst = (y * WIDTH + x) * 3
+            pixels[dst:dst + 3] = bytes(tint)
+
+    def shape_vertex(x: int, y: int) -> None:
+        nonlocal previous
+        if previous is not None:
+            ax, ay = previous
+            if primitive == 9:  # RECTS
+                for py in range(min(ay, y), max(ay, y) + 1):
+                    for px in range(min(ax, x), max(ax, x) + 1):
+                        plot(px, py)
+                previous = None
+                return
+            if primitive in (3, 4):  # LINES, LINE_STRIP
+                dx, dy = abs(x - ax), -abs(y - ay)
+                sx = 1 if ax < x else -1
+                sy = 1 if ay < y else -1
+                err = dx + dy
+                while True:
+                    for oy in range(line_width):
+                        for ox in range(line_width):
+                            plot(ax + ox, ay + oy)
+                    if ax == x and ay == y:
+                        break
+                    twice = 2 * err
+                    if twice >= dy:
+                        err += dy
+                        ax += sx
+                    if twice <= dx:
+                        err += dx
+                        ay += sy
+                if primitive == 3:
+                    previous = None
+                    return
+        previous = (x, y)
+
+    def bitmap_at(x: int, y: int, cell: int = 0) -> None:
+        bitmap = handles[handle]
+        stride = bitmap["stride"]
+        height = bitmap["height"]
+        source = bitmap["source"] + cell * stride * height
+        fmt = bitmap["fmt"]
+        for by in range(height):
+            py = y + by
+            if py < 0 or py >= HEIGHT:
+                continue
+            for bx in range(bitmap["width"]):
+                px = x + bx
+                if px < 0 or px >= WIDTH:
+                    continue
+                addr = source + by * stride + (bx if fmt == 3 else bx // 2 if fmt == 2 else bx // 8)
+                if addr >= len(ram_g) or addr < 0:
+                    continue
+                if fmt == 3:  # L8
+                    alpha = ram_g[addr]
+                elif fmt == 2:  # L4
+                    byte = ram_g[addr]
+                    alpha = ((byte >> 4) if bx % 2 == 0 else (byte & 15)) * 17
+                elif fmt == 1:  # L1
+                    alpha = 255 if ram_g[addr] & (128 >> (bx & 7)) else 0
+                else:
+                    continue
+                if not alpha:
+                    continue
+                dst = (py * WIDTH + px) * 3
+                for channel in range(3):
+                    old = pixels[dst + channel]
+                    pixels[dst + channel] = (tint[channel] * alpha +
+                                             old * (255 - alpha)) // 255
 
     for word in dl:
         if word == 0:
             break
         if word >> 30 == 1:  # VERTEX2F
-            if primitive != 1:
-                continue
             x = ((word >> 15) & 0x7fff) >> frac
             y = (word & 0x7fff) >> frac
-            bitmap = handles[handle]
-            source = bitmap["source"]
-            stride = bitmap["stride"]
-            fmt = bitmap["fmt"]
-            for by in range(bitmap["height"]):
-                py = y + by
-                if py < 0 or py >= HEIGHT:
-                    continue
-                for bx in range(bitmap["width"]):
-                    px = x + bx
-                    if px < 0 or px >= WIDTH:
-                        continue
-                    addr = source + by * stride + (bx if fmt == 3 else bx // 2)
-                    if addr >= len(ram_g):
-                        continue
-                    if fmt == 3:  # L8
-                        level = ram_g[addr]
-                    elif fmt == 2:  # L4
-                        byte = ram_g[addr]
-                        level = ((byte >> 4) if bx % 2 == 0 else (byte & 15)) * 17
-                    else:
-                        continue
-                    dst = (py * WIDTH + px) * 3
-                    pixels[dst:dst + 3] = bytes(level * channel // 255 for channel in tint)
+            if primitive == 1:
+                bitmap_at(x, y)
+            else:
+                shape_vertex(x, y)
+            continue
+        if word >> 30 == 2:  # VERTEX2II
+            if primitive == 1:
+                handle = (word >> 7) & 31
+                bitmap_at((word >> 21) & 511, (word >> 12) & 511, word & 127)
             continue
         op = word >> 24
         if op == 1:  # BITMAP_SOURCE
@@ -83,10 +142,22 @@ def render(ram_g: bytes, dl: list[int]) -> bytes:
             handles[handle]["width"] = (word >> 9) & 511
         elif op == 31:  # BEGIN
             primitive = word & 15
+            previous = None
         elif op == 33:  # END
             primitive = 0
+            previous = None
+        elif op == 14:  # LINE_WIDTH, in sixteenths of a pixel
+            line_width = max(1, (word & 4095) // 16)
+        elif op == 27:  # SCISSOR_XY
+            scissor = ((word >> 11) & 2047, word & 2047, scissor[2], scissor[3])
+        elif op == 28:  # SCISSOR_SIZE
+            scissor = (scissor[0], scissor[1], (word >> 12) & 4095, word & 4095)
         elif op == 38 and word & 4:  # CLEAR color
-            pixels[:] = bytes(clear) * (WIDTH * HEIGHT)
+            sx, sy, sw, sh = scissor
+            for py in range(max(0, sy), min(HEIGHT, sy + sh)):
+                for px in range(max(0, sx), min(WIDTH, sx + sw)):
+                    dst = (py * WIDTH + px) * 3
+                    pixels[dst:dst + 3] = bytes(clear)
         elif op == 39:  # VERTEX_FORMAT
             frac = word & 7
     return bytes(pixels)

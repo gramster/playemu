@@ -204,6 +204,29 @@ static uint32_t play_eve_cmd_word(const uint8_t *mem, uint16_t pos)
            ((uint32_t)mem[addr + 3] << 24);
 }
 
+static uint32_t play_eve_ram_word(const uint8_t *mem, uint32_t addr)
+{
+    if (addr > 1 * MiB - 4) {
+        return 0;
+    }
+    return mem[addr] | ((uint32_t)mem[addr + 1] << 8) |
+           ((uint32_t)mem[addr + 2] << 16) |
+           ((uint32_t)mem[addr + 3] << 24);
+}
+
+static void play_eve_emit_dl(uint8_t *mem, uint16_t *offset, uint32_t word)
+{
+    unsigned addr = 0x300000 + *offset;
+
+    if (*offset > 8 * KiB - 4) {
+        return;
+    }
+    for (unsigned i = 0; i < 4; i++) {
+        mem[addr + i] = word >> (i * 8);
+    }
+    *offset += 4;
+}
+
 static void play_eve_snapshot(const uint8_t *mem, uint16_t dl_bytes,
                               unsigned swap)
 {
@@ -240,6 +263,8 @@ static void play_eve_process_cmd(uint8_t *mem, uint16_t *read_pos,
                                  unsigned *swaps, const char *name)
 {
     unsigned limit = 1024;
+    static uint32_t font_addr[32];
+    static uint32_t font_first[32];
 
     while (*read_pos != write_pos && limit--) {
         uint32_t word = play_eve_cmd_word(mem, *read_pos);
@@ -293,10 +318,78 @@ static void play_eve_process_cmd(uint8_t *mem, uint16_t *read_pos,
             if (dst < 4 * MiB && bytes <= 4 * MiB - dst) {
                 memset(mem + dst, value, bytes);
             }
-        } else if (word == 0xffffff3b ||
-                   word == 0xffffff43) { /* CMD_SETFONT2 / CMD_SETBITMAP. */
+        } else if (word == 0xffffff3b) { /* CMD_SETFONT2. */
+            unsigned handle = play_eve_cmd_word(mem, *read_pos) & 31;
+            font_addr[handle] = play_eve_cmd_word(mem, (*read_pos + 4) & 0xfff);
+            font_first[handle] = play_eve_cmd_word(mem, (*read_pos + 8) & 0xfff);
+            *read_pos = (*read_pos + 12) & 0xfff;
+        } else if (word == 0xffffff43) { /* CMD_SETBITMAP. */
             *read_pos = (*read_pos + 12) & 0xfff;
         } else if (word == 0xffffff0c) { /* CMD_TEXT: x/y, font/options, NUL string. */
+            uint32_t xy = play_eve_cmd_word(mem, *read_pos);
+            uint32_t font_options = play_eve_cmd_word(mem, (*read_pos + 4) & 0xfff);
+            char label[256] = {0};
+            uint16_t string_pos = (*read_pos + 8) & 0xfff;
+            static unsigned text_logs;
+            for (unsigned i = 0; i < sizeof(label) - 1; i++) {
+                char ch = mem[0x308000 + ((string_pos + i) & 0xfff)];
+                if (!ch) {
+                    break;
+                }
+                label[i] = ch;
+            }
+            if (text_logs++ < 60) {
+                qemu_log_mask(LOG_UNIMP,
+                              "%s: CMD_TEXT x=%u y=%u font=%u opts=%u text=%s\n",
+                              name, xy & 0xffff, xy >> 16,
+                              font_options & 0xffff, font_options >> 16,
+                              label);
+            }
+            unsigned font = font_options & 31;
+            uint32_t fa = font_addr[font];
+            if (fa && fa < 1 * MiB - 256) {
+                unsigned fmt = play_eve_ram_word(mem, fa + 0x80);
+                unsigned stride = play_eve_ram_word(mem, fa + 0x84);
+                unsigned width = play_eve_ram_word(mem, fa + 0x88);
+                unsigned height = play_eve_ram_word(mem, fa + 0x8c);
+                unsigned source = play_eve_ram_word(mem, fa + 0x90) -
+                                  font_first[font] * stride * height;
+                int x = (int16_t)xy;
+                int y = (int16_t)(xy >> 16);
+                unsigned opts = font_options >> 16;
+                int total = 0;
+                for (const unsigned char *p = (void *)label; *p; p++) {
+                    total += mem[fa + *p];
+                }
+                if (opts & 2048) { /* OPT_RIGHTX */
+                    x -= total;
+                } else if (opts & 512) { /* OPT_CENTERX */
+                    x -= total / 2;
+                }
+                if (opts & 1024) { /* OPT_CENTERY */
+                    y -= height / 2;
+                }
+                if (fmt <= 7 && stride <= 1023 && width <= 511 &&
+                    height <= 511 && source < 1 * MiB) {
+                    play_eve_emit_dl(mem, dl_offset, 0x05000000 | font);
+                    play_eve_emit_dl(mem, dl_offset, 0x01000000 | source);
+                    play_eve_emit_dl(mem, dl_offset, 0x07000000 |
+                                     (fmt << 19) | (stride << 9) | height);
+                    play_eve_emit_dl(mem, dl_offset, 0x08000000 |
+                                     (width << 9) | height);
+                    play_eve_emit_dl(mem, dl_offset, 0x1f000001);
+                    for (const unsigned char *p = (void *)label; *p; p++) {
+                        if (x >= 0 && x <= 511 && y >= 0 && y <= 511) {
+                            play_eve_emit_dl(mem, dl_offset, 0x80000000 |
+                                             ((uint32_t)x << 21) |
+                                             ((uint32_t)y << 12) |
+                                             (font << 7) | *p);
+                        }
+                        x += mem[fa + *p];
+                    }
+                    play_eve_emit_dl(mem, dl_offset, 0x21000000);
+                }
+            }
             *read_pos = (*read_pos + 8) & 0xfff;
             for (unsigned i = 0; i < 256 && *read_pos != write_pos; i++) {
                 uint32_t chars = play_eve_cmd_word(mem, *read_pos);
@@ -310,11 +403,11 @@ static void play_eve_process_cmd(uint8_t *mem, uint16_t *read_pos,
             qemu_log_mask(LOG_UNIMP, "%s: unhandled CMD 0x%08x\n",
                           name, word);
         } else if (*dl_offset < 8 * KiB) {
-            unsigned addr = 0x300000 + *dl_offset;
-            for (unsigned i = 0; i < 4; i++) {
-                mem[addr + i] = word >> (i * 8);
-            }
-            *dl_offset += 4;
+            play_eve_emit_dl(mem, dl_offset, word);
+        }
+        /* REG_CMD_DL lets the guest measure coprocessor-generated DL data. */
+        for (unsigned i = 0; i < 4; i++) {
+            mem[0x302100 + i] = *dl_offset >> (8 * i);
         }
     }
     mem[0x3020f8] = *read_pos;

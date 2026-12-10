@@ -33,18 +33,20 @@ frame (`02000000 26000007 00000000`) on all three boards. A minimal SDHC
 model reports a stable clock and no card at `0x400b1024`, letting the K66
 image proceed into its main loop. All three images then publish drawing
 commands through FT81x `RAM_CMD` and `REG_CMD_WRITE`. The emulator now consumes
-`CMD_DLSTART`, raw display-list words, `CMD_TEXT` framing,
+`CMD_DLSTART`, raw display-list words, custom-font `CMD_TEXT` drawing,
 `CMD_MEMCPY`, `CMD_APPEND`, `CMD_MEMZERO`, `CMD_MEMSET`, and `CMD_SWAP`. The
-parser also recognizes `CMD_SETFONT2` (`0xffffff3b`) and `CMD_SETBITMAP`
-(`0xffffff43`) framing; their EVE side effects remain incomplete. The
+parser records `CMD_SETFONT2` (`0xffffff3b`) font metadata and recognizes
+`CMD_SETBITMAP` (`0xffffff43`) framing. It updates `REG_CMD_DL` as the
+coprocessor generates display-list words, so stock firmware can cache its
+text and graphics in RAM_G. The
 second swap on every board contains the same 136-byte display list, with
-bitmap setup, a bitmap draw, and text command; RT Play and Play+ then submit
-a 16-byte clear-to-black third list. `make -C emulator smoke` checks K66's
+bitmap setup, a bitmap draw, and text command. `make -C emulator smoke` checks K66's
 post-swap SDHC checkpoint and the second command swap on all three boards. These are boot
 checkpoints; I2C target register contents,
-audio samples, ADC values, EVE text rendering and pixels, and SD card contents
-remain incomplete. The command interpreter skips `CMD_SETBITMAP` side effects
-and `CMD_TEXT` drawing, so these frames cannot yet be rendered faithfully.
+audio samples, ADC values, and full EVE pixels remain incomplete. The
+command interpreter skips `CMD_SETBITMAP` side effects; the headless renderer
+supports the observed bitmap, text, line, and rectangle paths but not the
+complete EVE graphics pipeline.
 `make -C emulator frames` captures EVE RAM_G and RAM_DL at the second swap,
 renders the observed L8 bitmap path, and verifies identical nonblack
 320×240 pixels on all three stock images. The common pixel SHA-256 is
@@ -98,16 +100,24 @@ describes a device-capable USB controller with eight endpoints. Returning `0x88`
 capability lets initialization complete. The second-boot check now also
 rejects Play+ MemManage and HardFault exceptions.
 
+With a populated FAT32 card, all three stock images now build main-screen
+display lists. K66 emits labels including `Project`, `Overdrive`, `Bit Depth`,
+`Live Rec`, `Play`, and `Perform`; RT Play and Play+ emit `Project`, `Tempo`,
+`Track Swing`, and related controls. A no-card RT snapshot renders the stock
+`Insert SD Card` prompt from the guest's custom font data. The captured
+main-screen lists contain hundreds of bytes rather than the earlier 16-byte
+black clear list. The current renderer still shows only parts of those lists,
+so this is evidence of firmware progress, not a complete interactive UI.
+
 ## Next checkpoints
 
 1. Check sustained card reads and writes through the main UI, beyond startup
    directory creation and a successful second boot.
-2. Complete the EVE command interpreter, verify display lists, and render a
-   headless frame beyond the startup bitmap for each board. Setting
+2. Complete the EVE command interpreter and renderer for every graphic layer
+   of the main screen on each board. Setting
    `PLAY_EVE_SNAPSHOT_MAX` above two captures later swaps (up to 32) for
-   diagnosis. Current card-backed runs still show black lists after startup.
-   The previous Play+ MemManage fault at `0x600c4c5c` no longer occurs after
-   USB1 capability modeling; later UI frames remain unverified.
+   diagnosis. The previous Play+ MemManage fault at `0x600c4c5c` no longer
+   occurs after USB1 capability modeling.
 3. Model live control inputs and subsequent UI frames.
 4. Once the panel devices exist, use the same display and LED state as the
    graphic skin and headless screenshot path.

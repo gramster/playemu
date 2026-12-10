@@ -14,7 +14,7 @@ from pathlib import Path
 
 from eve_frame import HEIGHT, WIDTH, load_snapshot, render
 from skin.layout import (PAD_H, PAD_W, PAD_X, PAD_Y, PANEL_H, PANEL_W,
-                         SCREEN_X, SCREEN_Y, hit_pad, scaled)
+                         SCREEN_X, SCREEN_Y, ENCODER, hit_pad, scaled)
 
 
 MACHINES = ("play-k66", "play-rt", "play-plus")
@@ -87,6 +87,9 @@ class Panel:
         self.image_item = self.canvas.create_image(0, 0, anchor="nw")
         self.canvas.bind("<ButtonPress-1>", self.mouse_down)
         self.canvas.bind("<ButtonRelease-1>", self.mouse_up)
+        self.canvas.bind("<MouseWheel>", self.mouse_wheel)
+        self.canvas.bind("<Button-4>", self.mouse_wheel)
+        self.canvas.bind("<Button-5>", self.mouse_wheel)
         self.root.bind("<KeyPress>", self.key_down)
         self.root.bind("<KeyRelease>", self.key_up)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
@@ -144,6 +147,24 @@ class Panel:
                      event.y * self.view_divisor, False)
         self.pressed_pad = None
         self.redraw()
+
+    def mouse_wheel(self, event) -> None:
+        x, y = event.x * self.view_divisor, event.y * self.view_divisor
+        sx, sy = x * 3 // 2, y * 3 // 2
+        bx, by, bw, bh = ENCODER
+        if not (bx <= sx < bx + bw and by <= sy < by + bh):
+            return
+        direction = (event.delta if hasattr(event, "delta") and event.delta
+                     else (1 if event.num == 4 else -1))
+        button = "wheel-up" if direction > 0 else "wheel-down"
+        self.input_events([
+            {"type": "abs", "data": {"axis": "x", "value":
+             round(x * 32767 / (PANEL_W - 1))}},
+            {"type": "abs", "data": {"axis": "y", "value":
+             round(y * 32767 / (PANEL_H - 1))}},
+            {"type": "btn", "data": {"button": button, "down": True}},
+            {"type": "btn", "data": {"button": button, "down": False}},
+        ])
 
     def key_down(self, event) -> None:
         key = event.char

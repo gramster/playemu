@@ -160,3 +160,11 @@ encoder push (channel 6, code 12), and a right key (channel 10, code 10) in
 each stock image, along with pad events on both keypad buses and no reset.
 The guest GPIO poll is verified; full behavioral effects of every button
 and the 15 knobs/rotary encoder still need coverage.
+
+The K66 model now supplies the main rotary encoder's pulled-up PTA12/PTA13
+quadrature inputs. Scrolling over the encoder in the graphic panel schedules
+four 50 ms phases in either direction. The extended `panel-input-smoke`
+observes the stock image reading both directional phase sequences through
+GPIOA PDIR. This proves the electrical input path, not yet a visible UI
+change or a complete detent decode. The corresponding RT Play and Play+
+encoder pins still need to be identified from their stock images.

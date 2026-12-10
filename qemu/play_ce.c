@@ -76,6 +76,8 @@ static const struct {
 static const uint8_t play_button_mux_code[12] = {
     2, 3, 4, 5, 11, 6, 12, 7, 8, 9, 10, 13,
 };
+static const uint8_t play_encoder_cw[5] = {3, 2, 0, 1, 3};
+static const uint8_t play_encoder_ccw[5] = {3, 1, 0, 2, 3};
 
 static int play_panel_button_at(int x, int y)
 {
@@ -196,6 +198,11 @@ typedef struct PlayK66Machine {
     uint32_t gpio_a_pdor;
     uint32_t gpio_a_pddr;
     unsigned button_sample_logs;
+    QEMUTimer *encoder_timer;
+    int encoder_steps;
+    int encoder_direction;
+    unsigned encoder_phase;
+    unsigned encoder_sampled_phase;
     bool spi2_cs_active;
     unsigned spi2_transaction_byte;
     uint32_t spi2_transaction_addr;
@@ -1082,6 +1089,20 @@ static uint64_t play_k66_gpio_a_read(void *opaque, hwaddr offset,
         value = s->gpio_a_pdor;
     } else if (reg == 0x10) { /* PDIR: muxed button is active low on PTA29. */
         value = s->gpio_a_pdor & s->gpio_a_pddr;
+        /* Moth's tested K66 main encoder uses PTA12/PTA13 with pull-ups. */
+        value |= 3u << 12;
+        if (s->encoder_phase) {
+            const uint8_t *sequence = s->encoder_direction > 0 ?
+                                      play_encoder_cw : play_encoder_ccw;
+            unsigned bits = sequence[s->encoder_phase];
+            value = (value & ~(3u << 12)) | (bits << 12);
+            if (s->encoder_sampled_phase != s->encoder_phase) {
+                s->encoder_sampled_phase = s->encoder_phase;
+                qemu_log_mask(LOG_UNIMP,
+                              "play-k66.gpio-a: encoder phase %u, pins %u\n",
+                              s->encoder_phase, bits);
+            }
+        }
         if (!s->held_button ||
             ((s->gpio_a_pdor >> 25) & 15) !=
             play_button_mux_code[s->held_button - 1]) {
@@ -1127,6 +1148,27 @@ static const MemoryRegionOps play_k66_gpio_a_ops = {
     .valid.min_access_size = 1,
     .valid.max_access_size = 4,
 };
+
+static void play_k66_encoder_tick(void *opaque)
+{
+    PlayK66Machine *s = opaque;
+
+    if (s->encoder_phase == 4) {
+        s->encoder_phase = 0;
+        s->encoder_sampled_phase = 0;
+    }
+    if (!s->encoder_phase) {
+        if (!s->encoder_steps) {
+            return;
+        }
+        s->encoder_direction = s->encoder_steps > 0 ? 1 : -1;
+        s->encoder_steps -= s->encoder_direction;
+        s->encoder_phase = 1;
+    } else {
+        s->encoder_phase++;
+    }
+    timer_mod(s->encoder_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 50);
+}
 
 static uint64_t play_k66_gpio_d_read(void *opaque, hwaddr offset,
                                      unsigned size)
@@ -1298,6 +1340,16 @@ static void play_k66_input_event(DeviceState *dev, QemuConsole *src,
         unsigned bus;
         uint8_t code;
 
+        if (btn->down && (btn->button == INPUT_BUTTON_WHEEL_UP ||
+                          btn->button == INPUT_BUTTON_WHEEL_DOWN)) {
+            if (play_panel_button_at(s->pointer_x, s->pointer_y) == 6) {
+                s->encoder_steps += btn->button == INPUT_BUTTON_WHEEL_UP ? 1 : -1;
+                if (!timer_pending(s->encoder_timer)) {
+                    play_k66_encoder_tick(s);
+                }
+            }
+            return;
+        }
         if (btn->button != INPUT_BUTTON_LEFT) {
             return;
         }
@@ -1490,6 +1542,8 @@ static void play_k66_init(MachineState *machine)
     s->dma1_irq = qdev_get_gpio_in(core, 1);
     s->audio_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
                                   play_k66_audio_tick, s);
+    s->encoder_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL,
+                                    play_k66_encoder_tick, s);
     s->gpio_d_pdor = 1u << 15; /* EVE CS# deasserted at reset. */
     s->eve_mem = g_malloc0(4 * MiB);
     s->eve_mem[0x302000] = 0x7c; /* FT81x REG_ID. */
@@ -2365,6 +2419,7 @@ static void play_k66_finalize(Object *obj)
 {
     PlayK66Machine *s = (PlayK66Machine *)obj;
     timer_free(s->audio_timer);
+    timer_free(s->encoder_timer);
     g_free(s->eve_mem);
 }
 

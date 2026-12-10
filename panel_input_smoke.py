@@ -103,6 +103,31 @@ def check(qemu, firmware, card, machine, out_dir):
                         raise RuntimeError(f"{machine} did not poll button {channel}")
                 finally:
                     pointer(proc, x, y, False)
+            if machine == "play-k66":
+                bx, by, bw, bh = ENCODER
+                x, y = scaled(bx + bw // 2), scaled(by + bh // 2)
+                axes = [{"type": "abs", "data": {"axis": axis, "value":
+                         round(value * 32767 / (extent - 1))}}
+                        for axis, value, extent in (("x", x, PANEL_W),
+                                                    ("y", y, PANEL_H))]
+                for direction in ("wheel-up", "wheel-down"):
+                    expected = ("play-k66.gpio-a: encoder phase 3, pins " +
+                                ("1" if direction == "wheel-up" else "2"))
+                    previous = trace.read_text(errors="replace").count(expected)
+                    send(proc, {"execute": "input-send-event", "arguments": {
+                        "events": axes + [
+                            {"type": "btn", "data": {"button": direction,
+                                                     "down": True}},
+                            {"type": "btn", "data": {"button": direction,
+                                                     "down": False}}]}})
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline and proc.poll() is None:
+                        if trace.read_text(errors="replace").count(expected) > previous:
+                            break
+                        time.sleep(0.1)
+                    else:
+                        raise RuntimeError("K66 stock did not sample the encoder")
+                    time.sleep(0.16)
             if "addr 0xd0c data 0x5fa0004" in trace.read_text(errors="replace"):
                 raise RuntimeError(f"{machine} requested a reset after panel input")
         finally:

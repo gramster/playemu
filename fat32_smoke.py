@@ -64,7 +64,10 @@ def main() -> None:
         trace.unlink(missing_ok=True)
         reboot_cmd = cmd + ["-trace", f"enable=sdhci_send_command,file={trace}",
                             "-trace", f"enable=nvic_sysreg_write,file={trace}"]
-        with (args.out_dir / f"{machine}-stock-reboot.log").open("w") as log:
+        if machine == "play-plus":
+            reboot_cmd += ["-d", "int"]
+        reboot_log = args.out_dir / f"{machine}-stock-reboot.log"
+        with reboot_log.open("w") as log:
             proc = subprocess.Popen(reboot_cmd, stdout=subprocess.DEVNULL, stderr=log)
             try:
                 started = time.monotonic()
@@ -86,13 +89,18 @@ def main() -> None:
         reset_requests = (sum("addr 0xd0c data 0x5fa0004" in line
                               for line in trace.read_text().splitlines())
                           if trace.exists() else 0)
-        if reads < 10 or reset_requests or not expected <= root_names(image):
+        faults = (sum("taking pending nonsecure exception 4" in line or
+                      "taking pending nonsecure exception 3" in line
+                      for line in reboot_log.read_text().splitlines())
+                  if machine == "play-plus" else 0)
+        if reads < 10 or reset_requests or faults or not expected <= root_names(image):
             raise RuntimeError(f"stock {machine} failed to read populated card on reboot: "
                                f"{reads} CMD17 reads, {reset_requests} reset requests, "
+                               f"{faults} faults, "
                                f"{root_names(image)}")
         print(f"Stock {machine} mounted FAT32 and created: "
               + ", ".join(sorted(name.decode().strip() for name in expected))
-              + f"; reboot read {reads} sectors without a software reset")
+              + f"; reboot read {reads} sectors without a reset or fault")
 
 
 if __name__ == "__main__":

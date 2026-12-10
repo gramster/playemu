@@ -91,6 +91,12 @@ reset. The previously unimplemented GPIO2 returned zero, causing repeated
 startup splashes and software resets. A register-backed GPIO2 with pin 20
 initially high models the released button. The second-boot check now runs for
 at least eight seconds and rejects a guest SYSRESETREQ on all three boards.
+Play+ later faulted because USB1 `DCCPARAMS` at `0x402e0124` returned zero:
+its USB initialization failed, leaving a null context that the card-backed
+path eventually used. The [RT1060 reference manual](https://www.pjrc.com/teensy/IMXRT1060RM_rev3_annotations.pdf#page=2453)
+describes a device-capable USB controller with eight endpoints. Returning `0x88` for this read-only
+capability lets initialization complete. The second-boot check now also
+rejects Play+ MemManage and HardFault exceptions.
 
 ## Next checkpoints
 
@@ -100,8 +106,8 @@ at least eight seconds and rejects a guest SYSRESETREQ on all three boards.
    headless frame beyond the startup bitmap for each board. Setting
    `PLAY_EVE_SNAPSHOT_MAX` above two captures later swaps (up to 32) for
    diagnosis. Current card-backed runs still show black lists after startup.
-   Play+ subsequently reaches a MemManage fault at `0x600c4c5c` while reading
-   through an invalid pointer `0xf8802301`; that fault needs a separate trace.
+   The previous Play+ MemManage fault at `0x600c4c5c` no longer occurs after
+   USB1 capability modeling; later UI frames remain unverified.
 3. Model live control inputs and subsequent UI frames.
 4. Once the panel devices exist, use the same display and LED state as the
    graphic skin and headless screenshot path.

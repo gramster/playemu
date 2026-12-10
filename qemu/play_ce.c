@@ -163,6 +163,7 @@ typedef struct PlayRTMachine {
     bool semc_ip_done;
     MemoryRegion dcdc;
     uint32_t dcdc_regs[4];
+    MemoryRegion usb1_cap;
     PlaySDController usdhc1;
     MemoryRegion dwt;
     uint32_t dwt_ctrl;
@@ -1559,6 +1560,19 @@ static const MemoryRegionOps play_rt_gpio2_ops = {
     .valid.max_access_size = 4,
 };
 
+static uint64_t play_rt_usb1_cap_read(void *opaque, hwaddr offset,
+                                       unsigned size)
+{
+    return 0x88; /* USB1 DCCPARAMS: device capable, eight endpoints. */
+}
+
+static const MemoryRegionOps play_rt_usb1_cap_ops = {
+    .read = play_rt_usb1_cap_read,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 4,
+    .valid.max_access_size = 4,
+};
+
 static void play_rt_common_init(MachineState *machine, hwaddr image_base)
 {
     PlayRTMachine *s = (PlayRTMachine *)machine;
@@ -1649,6 +1663,11 @@ static void play_rt_common_init(MachineState *machine, hwaddr image_base)
                           s, "play-rt.gpio2", 0x90);
     memory_region_add_subregion_overlap(get_system_memory(), 0x401bc000,
                                         &s->gpio2, 1);
+    memory_region_init_io(&s->usb1_cap, OBJECT(machine),
+                          &play_rt_usb1_cap_ops, s,
+                          "play-rt.usb1-dccparams", 4);
+    memory_region_add_subregion_overlap(get_system_memory(), 0x402e0124,
+                                        &s->usb1_cap, 1);
     armv7m_load_kernel(s->armv7m.cpu, machine->kernel_filename,
                        image_base, 2 * MiB);
 }

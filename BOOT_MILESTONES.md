@@ -35,9 +35,10 @@ image proceed into its main loop. All three images then publish drawing
 commands through FT81x `RAM_CMD` and `REG_CMD_WRITE`. The emulator now consumes
 `CMD_DLSTART`, raw display-list words, `CMD_SETBITMAP`, `CMD_TEXT` framing,
 `CMD_MEMCPY`, `CMD_APPEND`, `CMD_MEMZERO`, `CMD_MEMSET`, and `CMD_SWAP`. The
-second swap on every board contains a nonblack display list; RT Play and
-Play+ submit a third. `make -C emulator smoke` checks K66's post-swap SDHC
-checkpoint and the second command swap on all three boards. These are boot
+second swap on every board contains the same 136-byte display list, with
+bitmap setup, a bitmap draw, and text command; RT Play and Play+ then submit
+a 16-byte clear-to-black third list. `make -C emulator smoke` checks K66's
+post-swap SDHC checkpoint and the second command swap on all three boards. These are boot
 checkpoints; I2C target register contents,
 audio samples, ADC values, EVE text rendering and pixels, and SD card contents
 remain incomplete. The command interpreter skips `CMD_SETBITMAP` side effects
@@ -55,6 +56,17 @@ first two writes match the stock sequence (`0x0030 = 0x4060`, then
 Both images write `REG_DLSWAP` and reach their first display swap. This proves
 display initialization and frame submission in headless QEMU, not correct
 screen pixels, input behavior, SD contents, audio, or device timing.
+
+Pinned QEMU also provides `fsl-esdhc-le` and `imx-usdhc` controllers with an
+SD-card bus. A direct substitution was tested against the three stock images
+and reverted: the K66 driver writes `SYSCTL=0x000e10e0`, after which QEMU's
+eSDHC model reports `PRSSTAT=0x01fa0000` without the clock-stable bit and the
+firmware polls indefinitely. An adapter that supplied that bit let K66 reach
+its later SD setup, but a blank 64 MiB attached card still stalled before a
+command was issued. The direct USDHC model stopped RT Play and Play+ before
+their first display swaps, even with no card. Reuse of QEMU's SD engine needs
+board-specific clock, register, and interrupt validation before it replaces
+the current no-card placeholder.
 
 ## Next checkpoints
 

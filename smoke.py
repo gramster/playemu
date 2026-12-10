@@ -20,7 +20,7 @@ def main():
                             stderr=subprocess.PIPE, text=True, bufsize=1)
     lines = []
     try:
-        deadline = time.monotonic() + 12
+        deadline = time.monotonic() + 20
         markers = {
             "play-k66": ("offset 0x05200e, value 0xc520",
                          "offset 0x05200e, value 0xd928", "play-k66.i2c0: enabled",

@@ -110,8 +110,12 @@ colored 322-LED frame. Set `PLAY_EVE_SNAPSHOT=<prefix>` when running QEMU
 directly to save the latest decoded colors in `<prefix>.latest.pled`.
 `make -C emulator audio-smoke` verifies RT Play and Play+ take periodic eDMA0
 half-buffer interrupts, execute their stock audio callbacks, and keep drawing
-the display. K66's DMA1 audio interrupt is covered by `smoke`. The emulator
-does not yet send the rendered samples to a host audio device.
+the display. K66's DMA1 audio interrupt is covered by `smoke`.
+The panel accepts `--audio` to play the stock 44.1 kHz stereo stream through
+macOS CoreAudio, or `--record-wav <path>` to save it through QEMU's WAV backend.
+`make -C emulator audio-output-smoke` checks a valid WAV stream from each
+board. The empty test cards contain no samples, so those recordings are silent;
+sample playback still needs an end-to-end check.
 
 The `play-k66` skeleton maps 2 MiB flash, 64 KiB lower SRAM, 192 KiB upper
 SRAM, 32 MiB external SDRAM, and the K66 peripheral window. The RT machines

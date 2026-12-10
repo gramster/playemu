@@ -20,9 +20,11 @@
 #include "qemu/units.h"
 #include "qemu/timer.h"
 #include "qemu/log.h"
+#include "qemu/audio.h"
 #include "system/address-spaces.h"
 #include "system/block-backend.h"
 #include "system/blockdev.h"
+#include "system/system.h"
 #include "ui/input.h"
 
 /* Moth's tested K66 pad map appears byte-for-byte in all three stock images.
@@ -252,6 +254,9 @@ typedef struct PlayK66Machine {
     uint32_t i2s_tcsr;
     QEMUTimer *audio_timer;
     qemu_irq dma1_irq;
+    AudioBackend *audio_be;
+    SWVoiceOut *audio_voice;
+    Notifier audio_exit;
     QEMUTimer *led_dma_timer;
     qemu_irq dma0_irq;
     unsigned led_frames;
@@ -349,6 +354,9 @@ typedef struct PlayRTMachine {
     uint8_t dma_regs[0x1400];
     QEMUTimer *audio_dma_timer;
     qemu_irq audio_dma_irq;
+    AudioBackend *audio_be;
+    SWVoiceOut *audio_voice;
+    Notifier audio_exit;
     bool audio_second_half;
     unsigned audio_irqs;
     QEMUTimer *led_dma_timer;
@@ -512,6 +520,62 @@ static void play_led_snapshot(hwaddr source)
     } else {
         fclose(file);
         unlink(temporary);
+    }
+}
+
+static void play_audio_callback(void *opaque, int free_bytes)
+{
+    /* The stock DMA clock supplies samples; the backend may request more. */
+}
+
+static void play_audio_open(MachineState *machine, AudioBackend **backend,
+                            SWVoiceOut **voice)
+{
+    struct audsettings settings = {
+        .freq = 44100,
+        .nchannels = 2,
+        .fmt = AUDIO_FORMAT_S16,
+        .big_endian = false,
+    };
+
+    if (!machine->audiodev) {
+        return;
+    }
+    *backend = audio_be_by_name(machine->audiodev, &error_fatal);
+    *voice = audio_be_open_out(*backend, NULL, "play.out", NULL,
+                               play_audio_callback, &settings);
+    audio_be_set_active_out(*backend, *voice, true);
+}
+
+static void play_audio_emit(AudioBackend *backend, SWVoiceOut *voice,
+                            hwaddr source)
+{
+    uint8_t pcm[512];
+
+    if (!voice) {
+        return;
+    }
+    cpu_physical_memory_read(source, pcm, sizeof(pcm));
+    audio_be_write(backend, voice, pcm, sizeof(pcm));
+}
+
+static void play_k66_audio_exit(Notifier *notifier, void *data)
+{
+    PlayK66Machine *s = container_of(notifier, PlayK66Machine, audio_exit);
+
+    if (s->audio_voice) {
+        audio_be_close_out(s->audio_be, s->audio_voice);
+        s->audio_voice = NULL;
+    }
+}
+
+static void play_rt_audio_exit(Notifier *notifier, void *data)
+{
+    PlayRTMachine *s = container_of(notifier, PlayRTMachine, audio_exit);
+
+    if (s->audio_voice) {
+        audio_be_close_out(s->audio_be, s->audio_voice);
+        s->audio_voice = NULL;
     }
 }
 
@@ -954,6 +1018,7 @@ static void play_k66_audio_tick(void *opaque)
     if (dst != 0x4002f022 || nbytes != 2) {
         return;
     }
+    play_audio_emit(s->audio_be, s->audio_voice, src);
     src += 512;
     if (s->audio_second_half) {
         src += (int32_t)play_k66_dma_reg(s, 0x102c, 4);
@@ -1775,6 +1840,11 @@ static void play_k66_init(MachineState *machine)
 
     s->dma0_irq = qdev_get_gpio_in(core, 0);
     s->dma1_irq = qdev_get_gpio_in(core, 1);
+    play_audio_open(machine, &s->audio_be, &s->audio_voice);
+    if (s->audio_voice) {
+        s->audio_exit.notify = play_k66_audio_exit;
+        qemu_add_exit_notifier(&s->audio_exit);
+    }
     s->led_dma_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
                                      play_k66_led_dma_complete, s);
     s->audio_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
@@ -2432,6 +2502,7 @@ static void play_rt_audio_dma_complete(void *opaque)
         dest != 0x40384020 || nbytes != 32 || count != 32) {
         return;
     }
+    play_audio_emit(s->audio_be, s->audio_voice, source);
     if (s->audio_second_half) {
         uint32_t next = play_rt_dma_reg(s, 0x1018, 4);
         uint8_t descriptor[0x20];
@@ -2801,6 +2872,11 @@ static void play_rt_common_init(MachineState *machine, hwaddr image_base)
     sysbus_realize(SYS_BUS_DEVICE(core), &error_fatal);
 
     create_unimplemented_device("play-rt.peripherals", 0x40000000, 0x04000000);
+    play_audio_open(machine, &s->audio_be, &s->audio_voice);
+    if (s->audio_voice) {
+        s->audio_exit.notify = play_rt_audio_exit;
+        qemu_add_exit_notifier(&s->audio_exit);
+    }
     s->audio_dma_irq = qdev_get_gpio_in(core, 0);
     s->audio_dma_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
                                        play_rt_audio_dma_complete, s);
@@ -2909,6 +2985,7 @@ static void play_rt_class_init(ObjectClass *oc, const void *data)
     mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-m7");
     mc->valid_cpu_types = cpu_types;
     mc->default_ram_size = 0;
+    machine_add_audiodev_property(mc);
 }
 
 static void play_plus_class_init(ObjectClass *oc, const void *data)
@@ -2930,18 +3007,30 @@ static void play_k66_class_init(ObjectClass *oc, const void *data)
     mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-m4");
     mc->valid_cpu_types = cpu_types;
     mc->default_ram_size = 0;
+    machine_add_audiodev_property(mc);
 }
 
 static void play_rt_finalize(Object *obj)
 {
     PlayRTMachine *s = (PlayRTMachine *)obj;
+    if (s->audio_exit.notify) {
+        qemu_remove_exit_notifier(&s->audio_exit);
+        play_rt_audio_exit(&s->audio_exit, NULL);
+    }
+    timer_free(s->audio_dma_timer);
+    timer_free(s->led_dma_timer);
     g_free(s->lpspi3.eve_mem);
 }
 
 static void play_k66_finalize(Object *obj)
 {
     PlayK66Machine *s = (PlayK66Machine *)obj;
+    if (s->audio_exit.notify) {
+        qemu_remove_exit_notifier(&s->audio_exit);
+        play_k66_audio_exit(&s->audio_exit, NULL);
+    }
     timer_free(s->audio_timer);
+    timer_free(s->led_dma_timer);
     timer_free(s->encoder_timer);
     g_free(s->eve_mem);
 }

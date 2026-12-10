@@ -121,9 +121,20 @@ class Panel:
         env = os.environ.copy()
         env["PLAY_EVE_SNAPSHOT"] = str(self.prefix)
         env["PLAY_EVE_SNAPSHOT_LATEST"] = "1"
-        cmd = [str(args.qemu), "-M", args.machine, "-nographic", "-qmp",
+        machine_spec = args.machine
+        audiodev = None
+        if args.audio:
+            machine_spec += ",audiodev=play"
+            audiodev = "coreaudio,id=play"
+        elif args.record_wav:
+            machine_spec += ",audiodev=play"
+            args.record_wav.parent.mkdir(parents=True, exist_ok=True)
+            audiodev = f"wav,id=play,path={args.record_wav}"
+        cmd = [str(args.qemu), "-M", machine_spec, "-nographic", "-qmp",
                "stdio", "-serial", "none", "-kernel", str(args.firmware),
                "-drive", f"if=sd,format=raw,file={args.card},snapshot=on"]
+        if audiodev:
+            cmd += ["-audiodev", audiodev]
         self.stderr = (args.out_dir / f"{args.machine}.stderr").open("w")
         self.proc = subprocess.Popen(cmd, env=env, stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, stderr=self.stderr,
@@ -268,6 +279,11 @@ def main() -> None:
     parser.add_argument("--firmware", type=Path)
     parser.add_argument("--card", type=Path)
     parser.add_argument("--out-dir", type=Path, default=Path(".build/panel"))
+    audio = parser.add_mutually_exclusive_group()
+    audio.add_argument("--audio", action="store_true",
+                       help="play stock audio through macOS CoreAudio")
+    audio.add_argument("--record-wav", type=Path,
+                       help="record stock audio to a WAV file")
     parser.add_argument("--full-size", action="store_true",
                         help="show the native 1536x1128 skin even on a small desktop")
     parser.add_argument("--preview", type=Path,

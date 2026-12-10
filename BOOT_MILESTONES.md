@@ -219,7 +219,11 @@ advances the descriptor at a 44.1 kHz half-buffer cadence, raises IRQ0, and
 reloads the guest descriptor on full completion. `audio-smoke` observes the
 stock callbacks executing at `0x60021240` (RT Play) and `0x00013a18` (Play+
 ITCM), followed by display swap 2. K66 already takes its DMA1 audio IRQ.
-Rendered PCM still needs a host audio sink and a playback check with samples.
+Both K66 and RT DMA streams now feed QEMU's optional audio backend as signed
+16-bit stereo at 44.1 kHz. `audio-output-smoke` checks valid WAV output from
+all three boards; its empty FAT32 cards yield silence. An exit notifier closes
+the audio voice so QEMU writes the WAV length fields on shutdown. Loading a
+sample through the stock menus and confirming nonzero PCM output remains.
 The audio clock also changes which startup swap first contains the main UI;
 the UI checks now identify that screen from its display list rather than a
 fixed swap number.

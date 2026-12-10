@@ -3465,18 +3465,18 @@ static void play_rt_usb1_midi_out(PlayRTMachine *s)
     play_rt_usb1_irq(s);
 }
 
-static void play_rt_usb1_midi_in(PlayRTMachine *s)
+static void play_rt_usb1_complete_in(PlayRTMachine *s, unsigned ep)
 {
-    uint32_t mask = 1u << 17;
+    uint32_t mask = 1u << (16 + ep);
     uint32_t base, qh[4], dtd[4], address, token, requested;
-    uint8_t packet[64];
+    uint8_t packet[1024];
 
     if (!s->usb1_host_configured ||
         !(s->usb1_regs[0x1b8 / 4] & mask)) {
         return;
     }
     base = s->usb1_regs[0x158 / 4] & ~0x7ffu;
-    cpu_physical_memory_read(base + 128 + 64, qh, sizeof(qh));
+    cpu_physical_memory_read(base + ep * 128 + 64, qh, sizeof(qh));
     address = qh[2] & ~31u;
     if (!address) {
         return;
@@ -3489,7 +3489,9 @@ static void play_rt_usb1_midi_in(PlayRTMachine *s)
     }
     if (requested) {
         cpu_physical_memory_read(dtd[2], packet, requested);
-        qemu_chr_fe_write_all(&s->usb1_chr, packet, requested);
+        if (ep == 1) {
+            qemu_chr_fe_write_all(&s->usb1_chr, packet, requested);
+        }
     }
     dtd[1] = token & ~0x7fff0080u;
     cpu_physical_memory_write(address + 4, &dtd[1], 4);
@@ -3497,7 +3499,8 @@ static void play_rt_usb1_midi_in(PlayRTMachine *s)
     s->usb1_regs[0x1bc / 4] |= mask;
     s->usb1_regs[0x144 / 4] |= 1;
     if (getenv("PLAY_USB_TRACE")) {
-        fprintf(stderr, "play-rt.usb1: MIDI IN %u bytes\n", requested);
+        fprintf(stderr, "play-rt.usb1: %s IN ep%u %u bytes\n",
+                ep == 1 ? "MIDI" : "host", ep, requested);
     }
     play_rt_usb1_irq(s);
 }
@@ -3552,6 +3555,9 @@ static void play_rt_usb1_write(void *opaque, hwaddr offset,
         } else if (s->usb1_host_stage == 3 && (value & 0x10000)) {
             s->usb1_host_configured = true;
             play_rt_usb1_midi_out(s);
+            for (unsigned ep = 1; ep < 8; ep++) {
+                play_rt_usb1_complete_in(s, ep);
+            }
             if (getenv("PLAY_USB_TRACE")) {
                 fprintf(stderr, "play-rt.usb1: host configured device\n");
             }
@@ -3584,8 +3590,10 @@ static void play_rt_usb1_write(void *opaque, hwaddr offset,
         if (value & 2) {
             play_rt_usb1_midi_out(s);
         }
-        if (value & (1u << 17)) {
-            play_rt_usb1_midi_in(s);
+        for (unsigned ep = 1; ep < 8; ep++) {
+            if (value & (1u << (16 + ep))) {
+                play_rt_usb1_complete_in(s, ep);
+            }
         }
         break;
     case 0x1b4: /* EPFLUSH */

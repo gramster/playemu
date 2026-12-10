@@ -49,6 +49,10 @@ bitmap. Later swaps can contain stock menu text. In a captured Play+
 main-screen sequence, the first two swaps matched FreePlay's EVE renderer
 exactly; the next two differed by at most one RGB level in 488 of 76,800
 pixels. Other graphics paths still need validation.
+An audit of 505 locally captured stock display lists found no unsupported
+opcode before the first `DISPLAY` instruction. The renderer now stops at that
+instruction even when stale bytes occupy its reserved argument bits; this
+removes stray left-edge glyphs from the Play+ text-entry screen.
 The binary `*.swap2.peve` files beside the PPMs contain the 1 MiB EVE RAM_G
 and 8 KiB RAM_DL snapshot for further renderer work.
 
@@ -92,8 +96,8 @@ main encoder or any of the 15 knobs to turn it. K66 receives encoder pin
 interrupts; RT Play and Play+ read the ENC1 position counter. The knobs feed
 the stock ADC channels behind the shared 15-slot mux. The panel also displays
 the stock RGB pad colors decoded from each board's 322-LED SPI DMA frame.
-Knob graphics remain placeholders.
-The display can omit graphics the current EVE renderer does not yet support.
+Knob graphics remain placeholders. Display workflows outside the captured
+stock screens still need visual validation.
 Closing the window terminates its QEMU process. The panel and its local
 snapshots are under `emulator/.build/panel/`.
 QEMU's copy-on-write SD overlays for the panel and snapshot-based smoke checks

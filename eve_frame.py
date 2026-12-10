@@ -139,7 +139,8 @@ def render(ram_g: bytes, dl: list[int],
                     plot(px, py, alpha / 255)
 
     for word in dl:
-        if word == 0:
+        # DISPLAY terminates the list; FT81x ignores its argument bits.
+        if word >> 24 == 0:
             break
         if word >> 30 == 1:  # VERTEX2F
             x = signed15(word >> 15) / (1 << frac)

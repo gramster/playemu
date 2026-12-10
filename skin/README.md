@@ -5,6 +5,10 @@ reference** and the 1350×1003 Play photo as a **color and material reference**.
 Neither source image is bundled. The generated charcoal texture has no logo,
 product name, or other Polyend branding. All control outlines are redrawn from
 the measured geometry in [layout.py](layout.py) and [build_art.py](build_art.py).
+Functional legends are redrawn from the line image: both lines under the 15
+knobs and the six right buttons, plus `Mute 16`, `Solo 32`, `Variation 48`,
+and `Select 64` under the last four pads. The two left buttons and three
+buttons beneath the screen are unlabeled in that reference.
 
 | Feature | Source image bounds (x, y, width, height) | Native skin |
 | --- | --- | --- |

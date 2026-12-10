@@ -49,10 +49,16 @@ def round_rect(img, box, radius, color, thickness=-1):
                         thickness, cv2.LINE_AA)
 
 
-def label(img, text, cx, y, scale=0.33):
+def label(img, text, cx, y, scale=0.5):
     width, _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, scale, 1)[0]
     cv2.putText(img, text, (cx - width // 2, y), cv2.FONT_HERSHEY_SIMPLEX,
-                scale, bgr((220, 226, 229)), 1, cv2.LINE_AA)
+                scale, bgr((238, 241, 242)), 1, cv2.LINE_AA)
+
+
+def label_lines(img, lines, cx, y, scale=0.5, gap=15):
+    for line in lines:
+        label(img, line, cx, y, scale)
+        y += gap
 
 
 def button(img, source_box, accent=False):
@@ -84,10 +90,12 @@ def build(texture_path: Path) -> np.ndarray:
 
     for box in (*LEFT_BUTTONS, *SCREEN_BUTTONS, *RIGHT_BUTTONS):
         button(img, box, accent=(box == SCREEN_BUTTONS[1]))
-    right_labels = ("Fill", "Patterns", "Save", "Copy", "View", "Shift")
-    for box, text in zip(RIGHT_BUTTONS, right_labels):
+    right_labels = (("Fill", "Delete"), ("Patterns", "Audio/MIDI"),
+                    ("Save", "Reset"), ("Copy", "Paste"),
+                    ("View", "Master FX"), ("Shift",))
+    for box, lines in zip(RIGHT_BUTTONS, right_labels):
         x, y, w, h = scaled_box(box)
-        label(img, text, x + w // 2, y + h + 14)
+        label_lines(img, lines, x + w // 2, y + h + 15)
 
     ex, ey, ew, eh = scaled_box(ENCODER)
     ec = (ex + ew // 2, ey + eh // 2)
@@ -97,9 +105,15 @@ def build(texture_path: Path) -> np.ndarray:
     cv2.line(img, (ec[0], ec[1] - ew // 2 + 7),
              (ec[0], ec[1] - ew // 2 + 16), bgr((178, 183, 184)), 2, cv2.LINE_AA)
 
-    names = (("Master Volume", "Note", "Sample", "Reverb Send", "Chance"),
-             ("Tempo", "Volume", "Sample Start", "Overdrive", "Randomize"),
-             ("Track Length", "Filter Cutoff", "Sample Attack", "Repeat Type", "Move"))
+    names = ((("Master Volume", "Limiter"), ("Note", "Microtune"),
+              ("Sample", "Folder"), ("Reverb Send", "Delay Send"),
+              ("Chance", "Action")),
+             (("Tempo", "Swing"), ("Volume", "Panning"),
+              ("Sample Start", "Sample End"), ("Overdrive", "Bit Depth"),
+              ("Randomize", "Randomize Type")),
+             (("Track Length", "Play Mode"), ("Filter Cutoff", "Resonance"),
+              ("Sample Attack", "Sample Decay"),
+              ("Repeat Type", "Repeat Grid"), ("Move", "Micromove")))
     for row, sy in enumerate(KNOB_Y):
         for col, sx in enumerate(KNOB_X):
             x, y = scaled(sx), scaled(sy)
@@ -110,7 +124,7 @@ def build(texture_path: Path) -> np.ndarray:
             cv2.circle(img, (cx, cy), r - 7, bgr((47, 53, 55)), 2, cv2.LINE_AA)
             cv2.line(img, (cx, cy - r + 6), (cx, cy - r + 15),
                      bgr((164, 172, 174)), 2, cv2.LINE_AA)
-            label(img, names[row][col], cx, y + 84, 0.31)
+            label_lines(img, names[row][col], cx, y + 83)
 
     for row, py in enumerate(PAD_Y):
         for col, px in enumerate(PAD_X):
@@ -124,6 +138,12 @@ def build(texture_path: Path) -> np.ndarray:
         sx = scaled((PAD_X[col - 1] + PAD_W + PAD_X[col]) // 2)
         cv2.line(img, (sx, scaled(PAD_Y[0]) - 2),
                  (sx, scaled(PAD_Y[-1] + PAD_H) + 2), bgr((198, 208, 211)), 1)
+    bottom_labels = (("Mute", "16"), ("Solo", "32"),
+                     ("Variation", "48"), ("Select", "64"))
+    for col, lines in enumerate(bottom_labels, 16):
+        cx = scaled(PAD_X[col]) + scaled(PAD_W) // 2
+        label_lines(img, lines, cx, scaled(PAD_Y[-1] + PAD_H) + 16,
+                    scale=0.44, gap=14)
     return img
 
 

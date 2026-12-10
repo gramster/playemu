@@ -15,6 +15,7 @@
 #include "hw/core/sysbus.h"
 #include "qemu/units.h"
 #include "qemu/timer.h"
+#include "qemu/log.h"
 #include "system/address-spaces.h"
 
 typedef struct PlayK66Machine {
@@ -32,6 +33,48 @@ typedef struct PlayK66Machine {
     uint8_t osc_regs[4];
     uint8_t smc_regs[4];
 } PlayK66Machine;
+
+typedef struct PlayRTI2CBus {
+    MemoryRegion mr;
+    unsigned bus_index;
+    uint32_t lpi2c_regs[32];
+    uint32_t lpi2c_status;
+    unsigned lpi2c_log_count;
+    bool codec_selected;
+    bool codec_read;
+    bool key_selected;
+    bool key_read;
+    bool key_expect_register;
+    uint8_t key_ptr;
+    uint8_t key_regs[256];
+    uint8_t codec_tx[4];
+    unsigned codec_tx_len;
+    uint16_t codec_ptr;
+    uint16_t codec_regs[128];
+    unsigned codec_rx_count;
+    unsigned codec_rx_phase;
+} PlayRTI2CBus;
+
+typedef struct PlayRTADC {
+    MemoryRegion mr;
+    uint32_t regs[24];
+} PlayRTADC;
+
+typedef struct PlayRTLPSPI {
+    MemoryRegion mr;
+    uint32_t regs[32];
+    uint32_t rx[32];
+    unsigned rx_head;
+    unsigned rx_count;
+    unsigned log_count;
+    bool cs_active;
+    unsigned transaction_byte;
+    uint32_t transaction_addr;
+    bool transaction_write;
+    uint8_t *eve_mem;
+    unsigned swaps;
+    unsigned eve_log_count;
+} PlayRTLPSPI;
 
 typedef struct PlayRTMachine {
     MachineState parent;
@@ -55,6 +98,11 @@ typedef struct PlayRTMachine {
     uint32_t usdhc_regs[64];
     MemoryRegion dwt;
     uint32_t dwt_ctrl;
+    PlayRTI2CBus i2c[2];
+    PlayRTADC adc[2];
+    PlayRTLPSPI lpspi3;
+    MemoryRegion gpio1;
+    uint32_t gpio1_regs[36];
 } PlayRTMachine;
 
 #define TYPE_PLAY_K66_MACHINE MACHINE_TYPE_NAME("play-k66")
@@ -422,11 +470,298 @@ static const MemoryRegionOps play_rt_dwt_ops = {
     .valid.max_access_size = 4,
 };
 
+static uint64_t play_rt_lpi2c_read(void *opaque, hwaddr offset,
+                                   unsigned size)
+{
+    PlayRTI2CBus *s = opaque;
+
+    if (offset == 0x14) {
+        return s->lpi2c_status | 1 |
+               (s->codec_rx_count ? 2 : 0); /* TDF and optional RDF. */
+    }
+    if (offset == 0x5c) {
+        return s->codec_rx_count << 16; /* RXCOUNT; TXCOUNT is zero. */
+    }
+    if (offset == 0x70) {
+        if (s->codec_rx_count) {
+            uint8_t byte;
+
+            if (s->key_selected && s->key_read) {
+                byte = s->key_ptr == 3 ? 0 : s->key_regs[s->key_ptr];
+            } else {
+                uint16_t reg = s->codec_regs[(s->codec_ptr >> 1) & 127];
+                byte = s->codec_rx_phase ? reg & 0xff : reg >> 8;
+                s->codec_rx_phase ^= 1;
+                if (!s->codec_rx_phase) {
+                    s->codec_ptr += 2;
+                }
+            }
+            s->codec_rx_count--;
+            return byte;
+        }
+        return 0x4000; /* MRDR.RXEMPTY */
+    }
+    return s->lpi2c_regs[offset >> 2];
+}
+
+static void play_rt_lpi2c_write(void *opaque, hwaddr offset,
+                                uint64_t value, unsigned size)
+{
+    PlayRTI2CBus *s = opaque;
+
+    if (offset == 0x14) {
+        s->lpi2c_status &= ~value; /* MSR flags are write-one-to-clear. */
+        return;
+    }
+    s->lpi2c_regs[offset >> 2] = value;
+    if (offset == 0x10) {
+        s->lpi2c_regs[offset >> 2] &= ~0x6u; /* FIFO/software reset bits. */
+    }
+    if (offset == 0x60) {
+        unsigned cmd = (value >> 8) & 7;
+
+        if (s->lpi2c_log_count++ < 64) {
+            qemu_log_mask(LOG_UNIMP, "play-rt.lpi2c%u: MTDR cmd=%u data=0x%02x\n",
+                          s->bus_index, cmd, (unsigned)value & 0xff);
+        }
+
+        if (cmd == 4) { /* START with seven-bit target address. */
+            qemu_log_mask(LOG_UNIMP, "play-rt.lpi2c%u: START address 0x%02x %s\n",
+                          s->bus_index, (unsigned)(value >> 1) & 0x7f,
+                          value & 1 ? "read" : "write");
+            s->codec_selected = s->bus_index == 1 &&
+                                ((value >> 1) & 0x7f) == 0x0a;
+            s->codec_read = !!(value & 1);
+            s->key_selected = ((value >> 1) & 0x7f) == 0x34;
+            s->key_read = !!(value & 1);
+            if (s->key_selected && !s->key_read) {
+                s->key_expect_register = true;
+            }
+            if (!s->codec_read) {
+                s->codec_tx_len = 0;
+            }
+            if (!s->codec_selected && !s->key_selected) {
+                s->lpi2c_status |= 0x400; /* NDF: no target model yet. */
+            }
+        } else if (cmd == 0 && s->codec_selected && !s->codec_read) {
+            if (s->codec_tx_len < sizeof(s->codec_tx)) {
+                s->codec_tx[s->codec_tx_len++] = value;
+            }
+            if (s->codec_tx_len == 2) {
+                s->codec_ptr = (s->codec_tx[0] << 8) | s->codec_tx[1];
+            } else if (s->codec_tx_len == 4) {
+                s->codec_regs[(s->codec_ptr >> 1) & 127] =
+                    (s->codec_tx[2] << 8) | s->codec_tx[3];
+            }
+        } else if (cmd == 0 && s->key_selected && !s->key_read) {
+            if (s->key_expect_register) {
+                s->key_ptr = value;
+                s->key_expect_register = false;
+            } else {
+                s->key_regs[s->key_ptr] = value;
+            }
+        } else if (cmd == 1 && ((s->codec_selected && s->codec_read) ||
+                                (s->key_selected && s->key_read))) {
+            s->codec_rx_count = ((unsigned)value & 0xff) + 1;
+            s->codec_rx_phase = 0;
+        } else if (cmd == 2) {
+            s->lpi2c_status |= 0x200; /* SDF: STOP detected. */
+            s->codec_selected = false;
+            s->key_selected = false;
+        }
+    }
+}
+
+static const MemoryRegionOps play_rt_lpi2c_ops = {
+    .read = play_rt_lpi2c_read,
+    .write = play_rt_lpi2c_write,
+    .endianness = DEVICE_NATIVE_ENDIAN,
+    .valid.min_access_size = 4,
+    .valid.max_access_size = 4,
+};
+
+static uint64_t play_rt_adc_read(void *opaque, hwaddr offset, unsigned size)
+{
+    PlayRTADC *adc = opaque;
+
+    if (offset == 0x20) {
+        return 1; /* HS.COCO0: software conversion complete. */
+    }
+    if (offset >= 0x24 && offset < 0x44) {
+        return 0x800; /* Neutral 12-bit control value. */
+    }
+    return adc->regs[offset >> 2];
+}
+
+static void play_rt_adc_write(void *opaque, hwaddr offset,
+                              uint64_t value, unsigned size)
+{
+    PlayRTADC *adc = opaque;
+    adc->regs[offset >> 2] = value;
+    if (offset == 0x48) {
+        adc->regs[offset >> 2] &= ~0x80u; /* GC.CAL self-clears. */
+    }
+}
+
+static const MemoryRegionOps play_rt_adc_ops = {
+    .read = play_rt_adc_read,
+    .write = play_rt_adc_write,
+    .endianness = DEVICE_NATIVE_ENDIAN,
+    .valid.min_access_size = 4,
+    .valid.max_access_size = 4,
+};
+
+static void play_rt_eve_write(PlayRTLPSPI *spi, uint32_t addr, uint8_t byte)
+{
+    if (addr >= 4 * MiB) {
+        return;
+    }
+    spi->eve_mem[addr] = byte;
+    if (addr == 0x302054 && byte) { /* REG_DLSWAP */
+        spi->swaps++;
+        spi->eve_mem[addr] = 0; /* Hardware completes the swap. */
+        qemu_log_mask(LOG_UNIMP, "play-rt.eve: display swap %u\n", spi->swaps);
+    }
+    if (addr >= 0x3020fc && addr < 0x302100) {
+        spi->eve_mem[addr - 4] = byte; /* Coprocessor consumes CMD FIFO. */
+    }
+    if (addr >= 0x302000 && addr < 0x303000 &&
+        spi->eve_log_count++ < 80) {
+        qemu_log_mask(LOG_UNIMP, "play-rt.eve: reg[0x%06x] = 0x%02x\n",
+                      addr, byte);
+    }
+}
+
+static uint8_t play_rt_eve_transfer(PlayRTLPSPI *spi, uint8_t byte)
+{
+    unsigned index = spi->transaction_byte++;
+
+    if (!spi->cs_active) {
+        return 0;
+    }
+    if (index == 0) {
+        spi->transaction_write = !!(byte & 0x80);
+        spi->transaction_addr = (byte & 0x3f) << 16;
+    } else if (index == 1) {
+        spi->transaction_addr |= byte << 8;
+    } else if (index == 2) {
+        spi->transaction_addr |= byte;
+    } else if (spi->transaction_write) {
+        play_rt_eve_write(spi, spi->transaction_addr + index - 3, byte);
+    } else if (index >= 4) {
+        uint32_t addr = spi->transaction_addr + index - 4;
+
+        if (addr < 4 * MiB) {
+            if (addr == 0x302000 && spi->eve_log_count++ < 80) {
+                qemu_log_mask(LOG_UNIMP, "play-rt.eve: REG_ID -> 0x%02x\n",
+                              spi->eve_mem[addr]);
+            }
+            return spi->eve_mem[addr];
+        }
+    }
+    return 0;
+}
+
+static uint64_t play_rt_lpspi_read(void *opaque, hwaddr offset,
+                                   unsigned size)
+{
+    PlayRTLPSPI *spi = opaque;
+
+    switch (offset) {
+    case 0x04: return 0x0404; /* Four-entry TX and RX FIFOs. */
+    case 0x14: return 0x401 | (spi->rx_count ? 2 : 0);
+    case 0x5c: return spi->rx_count << 16;
+    case 0x70: return spi->rx_count ? 0 : 2; /* RSR.RXEMPTY */
+    case 0x74:
+        if (spi->rx_count) {
+            uint32_t value = spi->rx[spi->rx_head];
+            spi->rx_head = (spi->rx_head + 1) & 31;
+            spi->rx_count--;
+            return value;
+        }
+        return 0;
+    default: return spi->regs[offset >> 2];
+    }
+}
+
+static void play_rt_lpspi_write(void *opaque, hwaddr offset,
+                                uint64_t value, unsigned size)
+{
+    PlayRTLPSPI *spi = opaque;
+
+    if (offset == 0x14) {
+        return; /* W1C status bits; immediate transfers leave TX ready. */
+    }
+    spi->regs[offset >> 2] = value;
+    if (offset == 0x10 && (value & (0x2 | 0x200))) {
+        spi->rx_head = spi->rx_count = 0;
+    }
+    if (offset == 0x64 && spi->rx_count < 32) {
+        if (spi->log_count++ < 128) {
+            qemu_log_mask(LOG_UNIMP,
+                          "play-rt.lpspi3: CS=%u byte=%u TDR=0x%08x TCR=0x%08x\n",
+                          spi->cs_active, spi->transaction_byte,
+                          (unsigned)value, spi->regs[0x60 >> 2]);
+        }
+        spi->rx[(spi->rx_head + spi->rx_count) & 31] =
+            play_rt_eve_transfer(spi, value);
+        spi->rx_count++;
+    }
+}
+
+static const MemoryRegionOps play_rt_lpspi_ops = {
+    .read = play_rt_lpspi_read,
+    .write = play_rt_lpspi_write,
+    .endianness = DEVICE_NATIVE_ENDIAN,
+    .valid.min_access_size = 4,
+    .valid.max_access_size = 4,
+};
+
+static uint64_t play_rt_gpio1_read(void *opaque, hwaddr offset, unsigned size)
+{
+    PlayRTMachine *s = opaque;
+    return s->gpio1_regs[offset >> 2];
+}
+
+static void play_rt_gpio1_write(void *opaque, hwaddr offset,
+                                uint64_t value, unsigned size)
+{
+    PlayRTMachine *s = opaque;
+    uint32_t old_dr = s->gpio1_regs[0];
+
+    switch (offset) {
+    case 0x00: s->gpio1_regs[0] = value; break;
+    case 0x84: s->gpio1_regs[0] |= value; break;
+    case 0x88: s->gpio1_regs[0] &= ~value; break;
+    case 0x8c: s->gpio1_regs[0] ^= value; break;
+    default: s->gpio1_regs[offset >> 2] = value; break;
+    }
+    if ((old_dr ^ s->gpio1_regs[0]) & (1u << 28)) {
+        s->lpspi3.cs_active = !(s->gpio1_regs[0] & (1u << 28));
+        s->lpspi3.transaction_byte = 0;
+        qemu_log_mask(LOG_UNIMP, "play-rt.eve: CS %s\n",
+                      s->lpspi3.cs_active ? "low" : "high");
+    }
+}
+
+static const MemoryRegionOps play_rt_gpio1_ops = {
+    .read = play_rt_gpio1_read,
+    .write = play_rt_gpio1_write,
+    .endianness = DEVICE_NATIVE_ENDIAN,
+    .valid.min_access_size = 4,
+    .valid.max_access_size = 4,
+};
+
 static void play_rt_common_init(MachineState *machine, hwaddr image_base)
 {
     PlayRTMachine *s = (PlayRTMachine *)machine;
     DeviceState *core;
     Clock *clock = clock_new(OBJECT(machine), "coreclk");
+
+    s->i2c[0].codec_regs[0] = 0xa011; /* SGTL5000 CHIP_ID, revision 0x11. */
+    s->gpio1_regs[0] = 1u << 28; /* FT81x chip select idles high. */
+    s->lpspi3.eve_mem = g_malloc0(4 * MiB);
+    s->lpspi3.eve_mem[0x302000] = 0x7c; /* FT81x REG_ID. */
 
     play_ram(&s->qspi, "play-rt.qspi", 0x60000000, 32 * MiB);
     play_ram(&s->itcm, "play-rt.itcm", 0, 512 * KiB);
@@ -480,6 +815,29 @@ static void play_rt_common_init(MachineState *machine, hwaddr image_base)
                           s, "play-rt.dwt", 8);
     memory_region_add_subregion_overlap(&s->armv7m.container, 0xe0001000,
                                         &s->dwt, 2);
+    for (unsigned i = 0; i < 2; i++) {
+        PlayRTI2CBus *bus = &s->i2c[i];
+        bus->bus_index = i + 1;
+        memory_region_init_io(&bus->mr, OBJECT(machine), &play_rt_lpi2c_ops,
+                              bus, i ? "play-rt.lpi2c2" : "play-rt.lpi2c1", 0x80);
+        memory_region_add_subregion_overlap(get_system_memory(),
+                                            0x403f0000 + i * 0x4000,
+                                            &bus->mr, 1);
+        PlayRTADC *adc = &s->adc[i];
+        memory_region_init_io(&adc->mr, OBJECT(machine), &play_rt_adc_ops,
+                              adc, i ? "play-rt.adc2" : "play-rt.adc1", 0x60);
+        memory_region_add_subregion_overlap(get_system_memory(),
+                                            0x400c4000 + i * 0x4000,
+                                            &adc->mr, 1);
+    }
+    memory_region_init_io(&s->lpspi3.mr, OBJECT(machine), &play_rt_lpspi_ops,
+                          &s->lpspi3, "play-rt.lpspi3", 0x80);
+    memory_region_add_subregion_overlap(get_system_memory(), 0x4039c000,
+                                        &s->lpspi3.mr, 1);
+    memory_region_init_io(&s->gpio1, OBJECT(machine), &play_rt_gpio1_ops,
+                          s, "play-rt.gpio1", 0x90);
+    memory_region_add_subregion_overlap(get_system_memory(), 0x401b8000,
+                                        &s->gpio1, 1);
     armv7m_load_kernel(s->armv7m.cpu, machine->kernel_filename,
                        image_base, 2 * MiB);
 }
@@ -528,6 +886,12 @@ static void play_k66_class_init(ObjectClass *oc, const void *data)
     mc->default_ram_size = 0;
 }
 
+static void play_rt_finalize(Object *obj)
+{
+    PlayRTMachine *s = (PlayRTMachine *)obj;
+    g_free(s->lpspi3.eve_mem);
+}
+
 static const TypeInfo play_k66_machine_info = {
     .name = TYPE_PLAY_K66_MACHINE,
     .parent = TYPE_MACHINE,
@@ -540,6 +904,7 @@ static const TypeInfo play_rt_machine_info = {
     .name = TYPE_PLAY_RT_MACHINE,
     .parent = TYPE_MACHINE,
     .instance_size = sizeof(PlayRTMachine),
+    .instance_finalize = play_rt_finalize,
     .class_init = play_rt_class_init,
     .interfaces = arm_machine_interfaces,
 };
@@ -548,6 +913,7 @@ static const TypeInfo play_plus_machine_info = {
     .name = TYPE_PLAY_PLUS_MACHINE,
     .parent = TYPE_MACHINE,
     .instance_size = sizeof(PlayRTMachine),
+    .instance_finalize = play_rt_finalize,
     .class_init = play_plus_class_init,
     .interfaces = arm_machine_interfaces,
 };

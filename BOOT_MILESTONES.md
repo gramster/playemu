@@ -27,17 +27,20 @@ vectors and watchdog unlocks. Play+ copies a nonempty section into ITCM at
 `0x00000008`; the machine keeps only the first eight reset vector bytes aliased
 to FlexSPI so that copy targets RAM. Both images pass XTALOSC24M, ARM/system/USB
 PLL, SEMC command and reset, DCDC ready, USDHC clock stable, and DWT delay
-checks in the current early peripheral model. They reach LPI2C1 master status
-at `0x403f0014`. The I2C bus and attached devices are not yet modeled, so
-this is an early boot checkpoint rather than a running UI.
+checks in the current early peripheral model. The LPI2C buses respond as an
+SGTL5000 at address `0x0a` and two TCA8418 keypads at `0x34`. The codec's
+first two writes match the stock sequence (`0x0030 = 0x4060`, then
+`0x0026 = 0x006c`). The EVE SPI model returns FT81x ID `0x7c` at `0x302000`.
+Both images write `REG_DLSWAP` and reach their first display swap. This proves
+display initialization and frame submission in headless QEMU, not correct
+screen pixels, input behavior, SD contents, audio, or device timing.
 
 ## Next checkpoints
 
 1. Model K66 I2C0 and attached devices, then drive the image to display
    initialization and its first EVE swap.
-2. Model RT/Play+ LPI2C1 and attached devices, then advance to SD and EVE.
-3. Model RT/Play+ I2C devices, SD transactions, EVE display, and control
-   inputs; record the first display swap for each image.
+2. Verify RT/Play+ EVE display lists and render a headless frame for each.
+3. Model SD transactions, live control inputs, and subsequent UI frames.
 4. Once the panel devices exist, use the same display and LED state as the
    graphic skin and headless screenshot path.
 

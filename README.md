@@ -30,16 +30,16 @@ copy is local to this repo and does not alter Delugemu.
 original Play's two Intel HEX streams, and emits flat local binaries plus a
 manifest into `.build/firmware/`. Firmware bytes are never tracked. `smoke`
 checks all three stock reset paths: K66 reaches I2C0 initialization after
-MCG/SMC and flash-controller setup, while RT Play and Play+ reach LPI2C1
-initialization after clock, SEMC, DCDC, and USDHC setup. It stops at those
-early checkpoints.
+MCG/SMC and flash-controller setup; RT Play and Play+ initialize their codec
+and keypad buses, read FT81x ID `0x7c`, and submit a first display swap. The
+screen pixels are not rendered yet, and SD transactions remain minimal.
 
 The `play-k66` skeleton maps 2 MiB flash, 64 KiB lower SRAM, 192 KiB upper
 SRAM, 32 MiB external SDRAM, and the K66 peripheral window. The RT machines
 map FlexSPI flash, ITCM, DTCM, OCRAM, and two 16 MiB SDRAM windows. Play+ also
 copies code into ITCM during startup. These are candidate addresses from the
-stock and Moth SDK analyses. Subsequent epic tasks add EVE, controls, SD
-transactions, audio, MIDI and Moth images.
+stock and Moth SDK analyses. Subsequent epic tasks complete EVE rendering,
+controls, SD transactions, audio, MIDI and Moth images.
 
 The pinned QEMU commit is `6e9a825c1d4e7b62d072e99a89ecd1a74c7f0d55`.
 The emulator's machine source is GPL-2.0-or-later because it links into QEMU.

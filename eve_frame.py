@@ -35,20 +35,26 @@ def render(ram_g: bytes, dl: list[int]) -> bytes:
     scissor = (0, 0, WIDTH, HEIGHT)
     clear = (0, 0, 0)
     tint = (255, 255, 255)
+    opacity = 255
+    context = []
 
     def plot(x: int, y: int) -> None:
         sx, sy, sw, sh = scissor
         if 0 <= x < WIDTH and 0 <= y < HEIGHT and sx <= x < sx + sw and sy <= y < sy + sh:
             dst = (y * WIDTH + x) * 3
-            pixels[dst:dst + 3] = bytes(tint)
+            for channel in range(3):
+                old = pixels[dst + channel]
+                pixels[dst + channel] = (tint[channel] * opacity +
+                                         old * (255 - opacity)) // 255
 
     def shape_vertex(x: int, y: int) -> None:
         nonlocal previous
         if previous is not None:
             ax, ay = previous
             if primitive == 9:  # RECTS
-                for py in range(min(ay, y), max(ay, y) + 1):
-                    for px in range(min(ax, x), max(ax, x) + 1):
+                grow = max(0, line_width - 1)
+                for py in range(min(ay, y) - grow, max(ay, y) + grow + 1):
+                    for px in range(min(ax, x) - grow, max(ax, x) + grow + 1):
                         plot(px, py)
                 previous = None
                 return
@@ -81,13 +87,14 @@ def render(ram_g: bytes, dl: list[int]) -> bytes:
         height = bitmap["height"]
         source = bitmap["source"] + cell * stride * height
         fmt = bitmap["fmt"]
+        sx, sy, sw, sh = scissor
         for by in range(height):
             py = y + by
-            if py < 0 or py >= HEIGHT:
+            if py < 0 or py >= HEIGHT or py < sy or py >= sy + sh:
                 continue
             for bx in range(bitmap["width"]):
                 px = x + bx
-                if px < 0 or px >= WIDTH:
+                if px < 0 or px >= WIDTH or px < sx or px >= sx + sw:
                     continue
                 addr = source + by * stride + (bx if fmt == 3 else bx // 2 if fmt == 2 else bx // 8)
                 if addr >= len(ram_g) or addr < 0:
@@ -101,13 +108,14 @@ def render(ram_g: bytes, dl: list[int]) -> bytes:
                     alpha = 255 if ram_g[addr] & (128 >> (bx & 7)) else 0
                 else:
                     continue
-                if not alpha:
+                coverage = alpha * opacity // 255
+                if not coverage:
                     continue
                 dst = (py * WIDTH + px) * 3
                 for channel in range(3):
                     old = pixels[dst + channel]
-                    pixels[dst + channel] = (tint[channel] * alpha +
-                                             old * (255 - alpha)) // 255
+                    pixels[dst + channel] = (tint[channel] * coverage +
+                                             old * (255 - coverage)) // 255
 
     for word in dl:
         if word == 0:
@@ -140,6 +148,8 @@ def render(ram_g: bytes, dl: list[int]) -> bytes:
             handles[handle]["height"] = word & 511
         elif op == 8:  # BITMAP_SIZE
             handles[handle]["width"] = (word >> 9) & 511
+        elif op == 16:  # COLOR_A
+            opacity = word & 255
         elif op == 31:  # BEGIN
             primitive = word & 15
             previous = None
@@ -160,6 +170,12 @@ def render(ram_g: bytes, dl: list[int]) -> bytes:
                     pixels[dst:dst + 3] = bytes(clear)
         elif op == 39:  # VERTEX_FORMAT
             frac = word & 7
+        elif op == 34:  # SAVE_CONTEXT
+            context.append((handle, primitive, previous, frac, line_width,
+                            scissor, clear, tint, opacity))
+        elif op == 35 and context:  # RESTORE_CONTEXT
+            (handle, primitive, previous, frac, line_width,
+             scissor, clear, tint, opacity) = context.pop()
     return bytes(pixels)
 
 

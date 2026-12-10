@@ -54,6 +54,17 @@ def capture(qemu: Path, firmware: Path, card: Path, machine: str,
     if left < 30 or right < 30:
         raise RuntimeError(f"{machine} main-screen pixels missing: "
                            f"left={left}, right={right}")
+    # The three bottom actions sit outside the temporary scissor rectangles
+    # used for list highlights. They require EVE SAVE/RESTORE_CONTEXT to work.
+    for label, x0, x1 in (("Live Rec", 8, 105), ("Play", 113, 210),
+                          ("Perform", 218, 312)):
+        cells = [pixels[(y * WIDTH + x) * 3:(y * WIDTH + x) * 3 + 3]
+                 for y in range(222, 238) for x in range(x0, x1)]
+        white = cells.count(b"\xff\xff\xff")
+        black = cells.count(b"\x00\x00\x00")
+        if white < 1000 or black < 50:
+            raise RuntimeError(f"{machine} {label} action missing: "
+                               f"white={white}, black={black}")
     (out_dir / f"{machine}-ui.ppm").write_bytes(
         f"P6\n{WIDTH} {HEIGHT}\n255\n".encode() + pixels)
     print(f"Stock {machine} built {len(dl)} UI words; "

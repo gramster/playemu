@@ -17,11 +17,11 @@ SNAPSHOT_SIZE = 12 + RAM_G_BYTES + RAM_DL_BYTES
 def capture(qemu: Path, firmware: Path, card: Path, machine: str,
             out_dir: Path) -> None:
     prefix = out_dir / f"{machine}-ui"
-    snapshot = Path(f"{prefix}.swap5.peve")
+    snapshot = Path(f"{prefix}.latest.peve")
     snapshot.unlink(missing_ok=True)
     env = os.environ.copy()
     env["PLAY_EVE_SNAPSHOT"] = str(prefix)
-    env["PLAY_EVE_SNAPSHOT_MAX"] = "5"
+    env["PLAY_EVE_SNAPSHOT_LATEST"] = "1"
     cmd = [str(qemu), "-M", machine, "-nographic", "-monitor", "none",
            "-serial", "none", "-kernel", str(firmware),
            "-drive", f"if=sd,format=raw,file={card},snapshot=on"]
@@ -32,14 +32,17 @@ def capture(qemu: Path, firmware: Path, card: Path, machine: str,
             deadline = time.monotonic() + 50
             while time.monotonic() < deadline and proc.poll() is None:
                 if snapshot.exists() and snapshot.stat().st_size == SNAPSHOT_SIZE:
-                    break
+                    _, dl = load_snapshot(snapshot)
+                    handles = {(word >> 7) & 31 for word in dl if word >> 30 == 2}
+                    if len(dl) >= 150 and {8, 11, 12} <= handles:
+                        break
                 time.sleep(0.1)
         finally:
             if proc.poll() is None:
                 proc.terminate()
             proc.wait(timeout=2)
     if not snapshot.exists() or snapshot.stat().st_size != SNAPSHOT_SIZE:
-        raise RuntimeError(f"{machine} did not produce its fifth EVE swap")
+        raise RuntimeError(f"{machine} did not produce its main-screen EVE swap")
 
     ram_g, dl = load_snapshot(snapshot)
     handles = {(word >> 7) & 31 for word in dl if word >> 30 == 2}

@@ -16,13 +16,10 @@ def check(machine: str, qemu: Path, firmware: Path, card: Path,
           out_dir: Path) -> None:
     prefix = out_dir / f"{machine}-knob-ui"
     latest = Path(f"{prefix}.latest.peve")
-    fifth = Path(f"{prefix}.swap5.peve")
     latest.unlink(missing_ok=True)
-    fifth.unlink(missing_ok=True)
     env = os.environ.copy()
     env["PLAY_EVE_SNAPSHOT"] = str(prefix)
     env["PLAY_EVE_SNAPSHOT_LATEST"] = "1"
-    env["PLAY_EVE_SNAPSHOT_MAX"] = "5"
     cmd = [str(qemu), "-M", machine, "-nographic", "-qmp", "stdio",
            "-serial", "none", "-kernel", str(firmware),
            "-drive", f"if=sd,format=raw,file={card},snapshot=on"]
@@ -33,10 +30,11 @@ def check(machine: str, qemu: Path, firmware: Path, card: Path,
             send(proc, {"execute": "qmp_capabilities"})
             deadline = time.monotonic() + 50
             while time.monotonic() < deadline and proc.poll() is None:
-                if (fifth.exists() and latest.exists() and
-                        fifth.stat().st_size == SNAPSHOT_SIZE and
-                        latest.stat().st_size == SNAPSHOT_SIZE):
-                    break
+                if latest.exists() and latest.stat().st_size == SNAPSHOT_SIZE:
+                    _, dl = load_snapshot(latest)
+                    handles = {(word >> 7) & 31 for word in dl if word >> 30 == 2}
+                    if len(dl) >= 150 and {8, 11, 12} <= handles:
+                        break
                 time.sleep(0.1)
             else:
                 raise RuntimeError(f"{machine} did not reach the main UI")

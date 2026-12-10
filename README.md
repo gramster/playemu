@@ -50,7 +50,7 @@ The binary `*.swap2.peve` files beside the PPMs contain the 1 MiB EVE RAM_G
 and 8 KiB RAM_DL snapshot for further renderer work.
 
 `make -C emulator ui-smoke` boots the three stock images with populated FAT32
-cards, captures their fifth EVE swap, and checks that the main-screen lists
+cards, captures their main-screen EVE swap, and checks that the lists
 contain custom-font glyphs and visible pixels on both sides of the panel.
 The generated `emulator/.build/frames/play-*-ui.ppm` files are headless
 previews; EVE effects and input are still incomplete.
@@ -108,6 +108,10 @@ screen remains fixed.
 LED DMA interrupt, and checks that all three firmwares produce the same
 colored 322-LED frame. Set `PLAY_EVE_SNAPSHOT=<prefix>` when running QEMU
 directly to save the latest decoded colors in `<prefix>.latest.pled`.
+`make -C emulator audio-smoke` verifies RT Play and Play+ take periodic eDMA0
+half-buffer interrupts, execute their stock audio callbacks, and keep drawing
+the display. K66's DMA1 audio interrupt is covered by `smoke`. The emulator
+does not yet send the rendered samples to a host audio device.
 
 The `play-k66` skeleton maps 2 MiB flash, 64 KiB lower SRAM, 192 KiB upper
 SRAM, 32 MiB external SDRAM, and the K66 peripheral window. The RT machines

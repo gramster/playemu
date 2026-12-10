@@ -347,6 +347,10 @@ typedef struct PlayRTMachine {
     PlayRTLPSPI lpspi3;
     MemoryRegion dma;
     uint8_t dma_regs[0x1400];
+    QEMUTimer *audio_dma_timer;
+    qemu_irq audio_dma_irq;
+    bool audio_second_half;
+    unsigned audio_irqs;
     QEMUTimer *led_dma_timer;
     qemu_irq led_dma_irq;
     unsigned led_frames;
@@ -2416,6 +2420,39 @@ static void play_rt_dma_set(PlayRTMachine *s, unsigned offset,
     }
 }
 
+static void play_rt_audio_dma_complete(void *opaque)
+{
+    PlayRTMachine *s = opaque;
+    uint32_t source = play_rt_dma_reg(s, 0x1000, 4);
+    uint32_t dest = play_rt_dma_reg(s, 0x1010, 4);
+    uint32_t nbytes = play_rt_dma_reg(s, 0x1008, 4);
+    uint16_t count = play_rt_dma_reg(s, 0x101e, 2);
+
+    if (!(play_rt_dma_reg(s, 0xc, 4) & 1) ||
+        dest != 0x40384020 || nbytes != 32 || count != 32) {
+        return;
+    }
+    if (s->audio_second_half) {
+        uint32_t next = play_rt_dma_reg(s, 0x1018, 4);
+        uint8_t descriptor[0x20];
+
+        cpu_physical_memory_read(next, descriptor, sizeof(descriptor));
+        memcpy(s->dma_regs + 0x1000, descriptor, sizeof(descriptor));
+    } else {
+        play_rt_dma_set(s, 0x1000, source + 512, 4);
+        play_rt_dma_set(s, 0x1016, 16, 2);
+    }
+    s->audio_second_half = !s->audio_second_half;
+    play_rt_dma_set(s, 0x24, play_rt_dma_reg(s, 0x24, 4) | 1, 4);
+    qemu_set_irq(s->audio_dma_irq, 1);
+    if (s->audio_irqs++ < 8) {
+        qemu_log_mask(LOG_UNIMP, "play-rt.audio: DMA0 half interrupt %u\n",
+                      s->audio_irqs);
+    }
+    timer_mod(s->audio_dma_timer,
+              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 2902500);
+}
+
 static void play_rt_led_dma_complete(void *opaque)
 {
     PlayRTMachine *s = opaque;
@@ -2466,12 +2503,18 @@ static void play_rt_dma_write(void *opaque, hwaddr offset,
         unsigned channel = value & 31;
         uint32_t mask = (value & 0x40) ? UINT32_MAX : (1u << channel);
         play_rt_dma_set(s, 0x24, play_rt_dma_reg(s, 0x24, 4) & ~mask, 4);
+        qemu_set_irq(s->audio_dma_irq,
+                     !!(play_rt_dma_reg(s, 0x24, 4) & 1));
         qemu_set_irq(s->led_dma_irq,
                      !!(play_rt_dma_reg(s, 0x24, 4) & (1u << 4)));
     } else if (offset == 0x1b) { /* SERQ: enable peripheral DMA request. */
         unsigned channel = value & 31;
         play_rt_dma_set(s, 0xc,
                         play_rt_dma_reg(s, 0xc, 4) | (1u << channel), 4);
+        if (channel == 0 && !timer_pending(s->audio_dma_timer)) {
+            timer_mod(s->audio_dma_timer,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 2902500);
+        }
         if (channel == 5 && !timer_pending(s->led_dma_timer)) {
             timer_mod(s->led_dma_timer,
                       qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1000000);
@@ -2758,6 +2801,9 @@ static void play_rt_common_init(MachineState *machine, hwaddr image_base)
     sysbus_realize(SYS_BUS_DEVICE(core), &error_fatal);
 
     create_unimplemented_device("play-rt.peripherals", 0x40000000, 0x04000000);
+    s->audio_dma_irq = qdev_get_gpio_in(core, 0);
+    s->audio_dma_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                       play_rt_audio_dma_complete, s);
     s->led_dma_irq = qdev_get_gpio_in(core, 4); /* RX DMA4/DMA20 IRQ. */
     s->led_dma_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
                                      play_rt_led_dma_complete, s);

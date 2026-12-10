@@ -111,7 +111,7 @@ so this is evidence of firmware progress, not a complete interactive UI.
 Font handle 8 is registered at RAM_G address zero and uses first character 32;
 its glyphs require interpreting that address as a valid font table and
 subtracting the first character from each bitmap cell. `make -C emulator
-ui-smoke` checks that all three fifth-swap lists include handles 8, 11, and
+ui-smoke` checks that all three main-screen lists include handles 8, 11, and
 12 and yield visible pixels on both halves of the panel.
 
 ## Next checkpoints
@@ -211,6 +211,18 @@ its RGB SHA-256 is
 `3273c2a8bf8cf264dcb100c00669c365345e95b60df6b23d0fabec9fe960463f`.
 This verifies the initial LED state and DMA callback. Later sequencer colors,
 LED timing, and audio/MIDI transport still need validation.
+
+RT Play and Play+ configure eDMA channel 0 to feed SAI at `0x40384020`.
+Its 32-byte minor loops complete a half buffer every 512 bytes, and the
+descriptor links back to a guest RAM TCD at `0x20000000`. The emulator now
+advances the descriptor at a 44.1 kHz half-buffer cadence, raises IRQ0, and
+reloads the guest descriptor on full completion. `audio-smoke` observes the
+stock callbacks executing at `0x60021240` (RT Play) and `0x00013a18` (Play+
+ITCM), followed by display swap 2. K66 already takes its DMA1 audio IRQ.
+Rendered PCM still needs a host audio sink and a playback check with samples.
+The audio clock also changes which startup swap first contains the main UI;
+the UI checks now identify that screen from its display list rather than a
+fixed swap number.
 
 ## FreePlay reference
 

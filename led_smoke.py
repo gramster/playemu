@@ -3,10 +3,11 @@
 
 import argparse
 import hashlib
-import os
 import subprocess
 import time
 from pathlib import Path
+
+from qemu_env import snapshot_env
 
 
 def capture(qemu: Path, firmware: Path, card: Path, machine: str,
@@ -14,7 +15,7 @@ def capture(qemu: Path, firmware: Path, card: Path, machine: str,
     prefix = out_dir / f"{machine}-led"
     snapshot = Path(f"{prefix}.latest.pled")
     snapshot.unlink(missing_ok=True)
-    env = os.environ.copy()
+    env = snapshot_env(out_dir)
     env["PLAY_EVE_SNAPSHOT"] = str(prefix)
     cmd = [str(qemu), "-M", machine, "-nographic", "-monitor", "none",
            "-serial", "none", "-kernel", str(firmware), "-drive",

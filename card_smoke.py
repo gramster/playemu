@@ -6,6 +6,8 @@ import subprocess
 import time
 from pathlib import Path
 
+from qemu_env import snapshot_env
+
 
 COMMANDS = {
     "play-k66": [0, 8, 55, 41, 2, 3, 9, 7, 55, 51,
@@ -26,7 +28,8 @@ def observe(qemu: Path, firmware: Path, card: Path,
            f"if=sd,format=raw,file={card},snapshot=on", "-trace",
            f"enable=sdhci_send_command,file={trace}"]
     with (out_dir / f"{machine}.sd.log").open("w") as log:
-        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=log)
+        proc = subprocess.Popen(cmd, env=snapshot_env(out_dir),
+                                stdout=subprocess.DEVNULL, stderr=log)
         try:
             deadline = time.monotonic() + 45
             expected = COMMANDS[machine]

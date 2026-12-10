@@ -91,6 +91,9 @@ Knob graphics remain placeholders.
 The display can omit graphics the current EVE renderer does not yet support.
 Closing the window terminates its QEMU process. The panel and its local
 snapshots are under `emulator/.build/panel/`.
+QEMU's copy-on-write SD overlays for the panel and snapshot-based smoke checks
+use `qemu-tmp` under their `.build` output directory; they do not consume the
+system temp volume.
 
 `make -C emulator card-smoke` attaches a generated blank 64 MiB card to each
 profile and checks stock SD commands. The QEMU card-backed controller is

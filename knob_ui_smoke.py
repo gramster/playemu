@@ -2,13 +2,13 @@
 """Verify that physical knob ADC samples drive each stock UI."""
 
 import argparse
-import os
 import subprocess
 import time
 from pathlib import Path
 
 from eve_frame import load_snapshot, render
 from panel_input_smoke import SNAPSHOT_SIZE, send
+from qemu_env import snapshot_env
 from skin.layout import KNOB_SIZE, KNOB_X, KNOB_Y, PANEL_H, PANEL_W, scaled
 
 
@@ -17,7 +17,7 @@ def check(machine: str, qemu: Path, firmware: Path, card: Path,
     prefix = out_dir / f"{machine}-knob-ui"
     latest = Path(f"{prefix}.latest.peve")
     latest.unlink(missing_ok=True)
-    env = os.environ.copy()
+    env = snapshot_env(out_dir)
     env["PLAY_EVE_SNAPSHOT"] = str(prefix)
     env["PLAY_EVE_SNAPSHOT_LATEST"] = "1"
     cmd = [str(qemu), "-M", machine, "-nographic", "-qmp", "stdio",

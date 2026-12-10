@@ -116,8 +116,9 @@ ui-smoke` checks that all three main-screen lists include handles 8, 11, and
 
 ## Next checkpoints
 
-1. Check sustained card reads and writes through the main UI, beyond startup
-   directory creation and a successful second boot.
+1. Complete K66 encoder navigation and import a WAV through its stock menu.
+   On RT Play and Play+, place a sample trigger and confirm nonzero PCM from
+   the imported file through the audio backend.
 2. Complete the EVE command interpreter and renderer for every graphic layer
    of the main screen on each board. Setting
    `PLAY_EVE_SNAPSHOT_MAX` above two captures later swaps (up to 32) for
@@ -222,8 +223,20 @@ ITCM), followed by display swap 2. K66 already takes its DMA1 audio IRQ.
 Both K66 and RT DMA streams now feed QEMU's optional audio backend as signed
 16-bit stereo at 44.1 kHz. `audio-output-smoke` checks valid WAV output from
 all three boards; its empty FAT32 cards yield silence. An exit notifier closes
-the audio voice so QEMU writes the WAV length fields on shutdown. Loading a
-sample through the stock menus and confirming nonzero PCM output remains.
+the audio voice so QEMU writes the WAV length fields on shutdown. Triggering
+an imported sample and confirming nonzero PCM output remains.
+Further Play+ and RT Play runs with a 44.1 kHz mono WAV in `/SAMPLES` reached
+the stock browser, created `/workspace/SAMPLES/000 TONE.WAV`, and returned to
+the browser. The imported PCM payload matches the original on both boards;
+the stock importer changes the RIFF length field by eight bytes. A Play+
+trace around this operation recorded 205 CMD17 reads and 202 CMD24 writes
+without an SDHCI error. The earlier observation of a full `Loading samples`
+bar after 60 seconds did not reproduce with the corrected input sequence.
+This verifies sustained card writes and file import on both RT boards; actual
+sample playback and nonzero audio output still need a sequencer trigger.
+The same physical input sequence did not reach `Samples` on K66: its encoder
+wheel left the stock UI in the File submenu. K66 menu navigation remains an
+input-model checkpoint before testing its sample import.
 The audio clock also changes which startup swap first contains the main UI;
 the UI checks now identify that screen from its display list rather than a
 fixed swap number.
@@ -233,6 +246,14 @@ fixed swap number.
 `../freeplay` includes a Unicorn virtual device, not only a patcher. Its
 `cfw/vdev/hle.py` has stock Play RT 1.6.0 and Play+ 1.3.0 profiles with
 matching input-listener slots for pad, button, knob, touch, and encoder.
+Its `cfw/vdev/flows.py` drives the stock Play+ menu through `Samples > Load
+Files or Folders`, selects a WAV, presses soft key 3 for Auto Name, and uses
+button 0 to confirm; the virtual-device tests allow 3 seconds for the import.
+The virtual device hooks the firmware's `disk_read` and `disk_write` functions
+and serves sectors directly from a FAT32 file, so its passing import tests
+help validate the UI sequence while leaving our lower-level USDHC path open.
+FreePlay reports hardware use on Play+; its RT Play build has only virtual
+testing and its K66 target is still incomplete.
 `docs/FIRMWARE_NOTES.md` records button IDs, the 15 knob labels, and menu
 layout. Its virtual device injects events at that listener and substitutes
 SD, USB, and LED functions, whereas this QEMU model exercises the stock

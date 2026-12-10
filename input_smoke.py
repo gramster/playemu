@@ -2,10 +2,11 @@
 """Send a QEMU key through each stock Play keypad interrupt path."""
 
 import argparse
-import os
 import subprocess
 import time
 from pathlib import Path
+
+from qemu_env import snapshot_env
 
 from eve_frame import RAM_DL_BYTES, RAM_G_BYTES, load_snapshot
 
@@ -23,7 +24,7 @@ def check_machine(qemu: Path, firmware: Path, card: Path, machine: str,
                     "play-rt.lpi2c1")
     for path in (fifth, *later, trace):
         path.unlink(missing_ok=True)
-    env = os.environ.copy()
+    env = snapshot_env(out_dir)
     env["PLAY_EVE_SNAPSHOT"] = str(prefix)
     env["PLAY_EVE_SNAPSHOT_MAX"] = "12"
     cmd = [str(qemu), "-M", machine, "-nographic", "-monitor", "stdio",

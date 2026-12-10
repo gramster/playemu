@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import subprocess
 import threading
 import zlib
@@ -13,6 +12,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from eve_frame import HEIGHT, WIDTH, load_snapshot, render
+from qemu_env import snapshot_env
 from skin.layout import (PAD_H, PAD_W, PAD_X, PAD_Y, PANEL_H, PANEL_W,
                          SCREEN_X, SCREEN_Y, ENCODER, KNOB_X, KNOB_Y,
                          KNOB_SIZE, hit_pad, scaled)
@@ -118,7 +118,7 @@ class Panel:
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.redraw()
 
-        env = os.environ.copy()
+        env = snapshot_env(args.out_dir)
         env["PLAY_EVE_SNAPSHOT"] = str(self.prefix)
         env["PLAY_EVE_SNAPSHOT_LATEST"] = "1"
         machine_spec = args.machine

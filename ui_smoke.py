@@ -2,12 +2,12 @@
 """Verify stock Play main-screen display lists on populated FAT32 cards."""
 
 import argparse
-import os
 import subprocess
 import time
 from pathlib import Path
 
 from eve_frame import HEIGHT, RAM_DL_BYTES, RAM_G_BYTES, WIDTH, load_snapshot, render
+from qemu_env import snapshot_env
 
 
 MACHINES = ("play-k66", "play-rt", "play-plus")
@@ -19,7 +19,7 @@ def capture(qemu: Path, firmware: Path, card: Path, machine: str,
     prefix = out_dir / f"{machine}-ui"
     snapshot = Path(f"{prefix}.latest.peve")
     snapshot.unlink(missing_ok=True)
-    env = os.environ.copy()
+    env = snapshot_env(out_dir)
     env["PLAY_EVE_SNAPSHOT"] = str(prefix)
     env["PLAY_EVE_SNAPSHOT_LATEST"] = "1"
     cmd = [str(qemu), "-M", machine, "-nographic", "-monitor", "none",

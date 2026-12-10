@@ -3,12 +3,12 @@
 
 import argparse
 import json
-import os
 import subprocess
 import time
 from pathlib import Path
 
 from eve_frame import RAM_DL_BYTES, RAM_G_BYTES
+from qemu_env import snapshot_env
 from skin.layout import (ENCODER, LEFT_BUTTONS, PAD_H, PAD_W, PAD_X, PAD_Y,
                          PANEL_H, PANEL_W, RIGHT_BUTTONS, KNOB_X, KNOB_Y,
                          KNOB_SIZE, SCREEN_H,
@@ -56,7 +56,7 @@ def check(qemu, firmware, card, machine, out_dir):
     trace = out_dir / f"{machine}-panel.trace"
     fifth.unlink(missing_ok=True)
     trace.unlink(missing_ok=True)
-    env = os.environ.copy()
+    env = snapshot_env(out_dir)
     env["PLAY_EVE_SNAPSHOT"] = str(prefix)
     env["PLAY_EVE_SNAPSHOT_MAX"] = "5"
     cmd = [str(qemu), "-M", machine, "-nographic", "-qmp", "stdio",

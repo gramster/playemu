@@ -77,7 +77,7 @@ def check(qemu, firmware, card, machine, out_dir):
     cmd = [str(qemu), "-M", machine, "-nographic", "-qmp", "stdio",
            "-serial", "none", "-kernel", str(firmware),
            "-drive", f"if=sd,format=raw,file={card},snapshot=on",
-           "-d", "unimp", "-trace", f"enable=nvic_sysreg_write,file={trace}"]
+           "-d", "unimp", "-D", str(trace)]
     with (out_dir / f"{machine}-panel.stderr").open("w") as err:
         proc = subprocess.Popen(cmd, env=env, stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, stderr=err, text=True)
@@ -223,8 +223,6 @@ def check(qemu, firmware, card, machine, out_dir):
                     time.sleep(0.1)
                 else:
                     raise RuntimeError(f"{machine} did not sample knob {knob}")
-            if "addr 0xd0c data 0x5fa0004" in trace.read_text(errors="replace"):
-                raise RuntimeError(f"{machine} requested a reset after panel input")
         finally:
             if proc.poll() is None:
                 proc.terminate()

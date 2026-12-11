@@ -2129,6 +2129,7 @@ static void play_k66_key_event(PlayK66Machine *s, unsigned bus_index,
 
 static void play_k66_rotate(PlayK66Machine *s, int knob, int direction)
 {
+    play_skin_rotary(play_skin, knob, direction, s->gesture_active);
     if (knob < 0) {
         s->encoder_steps += direction;
         qemu_log_mask(LOG_UNIMP, "play-k66.encoder: queued step %d\n",
@@ -2264,6 +2265,7 @@ static void play_k66_input_event(DeviceState *dev, QemuConsole *src,
         }
         if (!btn->down && s->gesture_active) {
             s->gesture_active = false;
+            play_skin_rotary_release(play_skin);
             return;
         }
         if (s->held_code) {
@@ -3782,6 +3784,7 @@ static void play_rt_key_event(PlayRTMachine *s, unsigned bus_index,
 
 static void play_rt_rotate(PlayRTMachine *s, int knob, int direction)
 {
+    play_skin_rotary(play_skin, knob, direction, s->gesture_active);
     if (knob < 0) {
         s->enc1_position += direction > 0 ? 4u : -4u;
         qemu_log_mask(LOG_UNIMP, "play-rt.enc1: rotated to %d\n",
@@ -3921,6 +3924,7 @@ static void play_rt_input_event(DeviceState *dev, QemuConsole *src,
         }
         if (!btn->down && s->gesture_active) {
             s->gesture_active = false;
+            play_skin_rotary_release(play_skin);
             return;
         }
         if (s->held_code) {

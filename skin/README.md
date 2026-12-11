@@ -52,4 +52,7 @@ To regenerate it after editing layout or colors, run
 `python3 skin/build_art.py` from the repository
 root with OpenCV and NumPy installed. The script also writes an ignored static
 preview to `.build/panel/faceplate-static.png`. The live EVE screen,
-LED colors, and pressed-pad accent are composited by QEMU.
+LED colors, pressed and latched pad and button accents, and temporary encoder
+turn highlights are composited by QEMU. Holding computer Shift lights the
+faceplate Shift button. The outlined center of the main encoder lights while
+its push switch is held.

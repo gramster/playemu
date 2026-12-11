@@ -32,5 +32,7 @@ void play_skin_set_font(PlaySkin *skin, unsigned handle, unsigned source,
 void play_skin_leds(PlaySkin *skin, const uint8_t rgb[322 * 3]);
 void play_skin_pad(PlaySkin *skin, int pad, bool down);
 void play_skin_button(PlaySkin *skin, unsigned channel, bool down);
+void play_skin_rotary(PlaySkin *skin, int knob, int direction, bool held);
+void play_skin_rotary_release(PlaySkin *skin);
 
 #endif

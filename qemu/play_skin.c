@@ -8,6 +8,7 @@
 #include "ui/console.h"
 #include "ui/vgafont.h"
 #include "qemu/error-report.h"
+#include "qemu/timer.h"
 #include "qemu/units.h"
 #include "play_skin.h"
 #include <math.h>
@@ -47,6 +48,11 @@ struct PlaySkin {
     uint8_t leds[322 * 3];
     bool pad_active[160];
     bool button_active[12];
+    QEMUTimer *rotary_timer;
+    int rotary_knob;
+    int rotary_direction;
+    bool rotary_active;
+    bool rotary_held;
     bool dirty;
     bool eve_dirty;
 };
@@ -286,6 +292,8 @@ static const uint16_t pad_x[20] = {
     1170, 1274, 1373, 1477, 1581, 1685, 1790, 1894, 1998, 2102,
 };
 static const uint16_t pad_y[8] = {758, 862, 966, 1071, 1178, 1282, 1386, 1490};
+static const uint16_t knob_x[5] = {839, 1049, 1259, 1470, 1680};
+static const uint16_t knob_y[3] = {175, 370, 565};
 static const struct { uint16_t x, y, w, h; } buttons[12] = {
     {110, 176, 132, 133}, {1862, 159, 133, 132},
     {2071, 159, 132, 132}, {110, 375, 132, 133},
@@ -327,6 +335,40 @@ static void play_skin_model_label(uint32_t *dst, int stride, const char *label)
                                    y + 4 + row * 2, 2, 2, 232, 236, 237);
                 }
             }
+        }
+    }
+}
+
+static void play_skin_rotary_highlight(PlaySkin *s, uint32_t *dst, int stride)
+{
+    if (!s->rotary_active) return;
+    int cx, cy, radius, center_gap;
+    if (s->rotary_knob < 0) {
+        cx = scaled(118 + 58);
+        cy = scaled(557 + 58);
+        radius = scaled(116) / 2 - 5;
+        center_gap = scaled(15);
+    } else {
+        int knob = s->rotary_knob;
+        cx = scaled(knob_x[knob % 5] + 50);
+        cy = scaled(knob_y[knob / 5] + 50);
+        radius = scaled(100) / 2 - 5;
+        center_gap = 1;
+    }
+    for (int y = cy - radius; y <= cy + radius; y++) {
+        if (y < CROP_TOP || y >= CROP_TOP + VIEW_H) continue;
+        for (int x = cx - radius; x <= cx + radius; x++) {
+            int dx = x - cx, dy = y - cy;
+            if (x < 0 || x >= SKIN_W || dx * dx + dy * dy > radius * radius ||
+                (s->rotary_direction < 0 ? dx >= -center_gap : dx <= center_gap)) {
+                continue;
+            }
+            uint32_t old = dst[(y - CROP_TOP) * stride + x];
+            unsigned r = ((((old >> 16) & 255u) * 2u) + 232u * 3u) / 5u;
+            unsigned g = ((((old >> 8) & 255u) * 2u) + 134u * 3u) / 5u;
+            unsigned b = (((old & 255u) * 2u) + 69u * 3u) / 5u;
+            dst[(y - CROP_TOP) * stride + x] =
+                0xff000000u | r << 16 | g << 8 | b;
         }
     }
 }
@@ -387,19 +429,25 @@ static void play_skin_update(void *opaque)
         }
     }
     for (int i = 0; i < 12; i++) {
-        if (!s->button_active[i]) continue;
+        if (!s->button_active[i] || i == 6) continue;
         int x = scaled(buttons[i].x), y = scaled(buttons[i].y);
         int w = scaled(buttons[i].w), h = scaled(buttons[i].h);
-        play_skin_rect(dst, stride, x + 2, y + 2, w - 4, 2, 255, 150, 55);
-        play_skin_rect(dst, stride, x + 2, y + h - 4, w - 4, 2, 255, 150, 55);
-        play_skin_rect(dst, stride, x + 2, y + 2, 2, h - 4, 255, 150, 55);
-        play_skin_rect(dst, stride, x + w - 4, y + 2, 2, h - 4, 255, 150, 55);
+        play_skin_rect(dst, stride, x + 4, y + 4, w - 8, h - 8, 208, 104, 57);
+        play_skin_rect(dst, stride, x + 4, y + 4, w - 8, 3, 255, 197, 113);
+        play_skin_rect(dst, stride, x + 4, y + h - 7, w - 8, 3, 255, 197, 113);
+        play_skin_rect(dst, stride, x + 4, y + 4, 3, h - 8, 255, 197, 113);
+        play_skin_rect(dst, stride, x + w - 7, y + 4, 3, h - 8, 255, 197, 113);
     }
+    play_skin_rotary_highlight(s, dst, stride);
     /* The outlined center is the push target; either outer side rotates. */
     int push_x = scaled(118 + 116 / 2 - 15);
     int push_w = scaled(30);
     int push_y = scaled(557 + 8);
     int push_h = scaled(100);
+    if (s->button_active[6]) {
+        play_skin_rect(dst, stride, push_x + 2, push_y + 2,
+                       push_w - 4, push_h - 4, 224, 117, 60);
+    }
     play_skin_rect(dst, stride, push_x, push_y, 2, push_h, 218, 131, 75);
     play_skin_rect(dst, stride, push_x + push_w - 2, push_y, 2, push_h, 218, 131, 75);
     play_skin_rect(dst, stride, push_x, push_y, push_w, 2, 218, 131, 75);
@@ -419,6 +467,13 @@ static const GraphicHwOps play_skin_ops = {
     .gfx_update = play_skin_update,
 };
 
+static void play_skin_rotary_timeout(void *opaque)
+{
+    PlaySkin *s = opaque;
+    s->rotary_active = false;
+    s->dirty = true;
+}
+
 PlaySkin *play_skin_new(DeviceState *owner, const char *path,
                         const char *model_label)
 {
@@ -435,6 +490,8 @@ PlaySkin *play_skin_new(DeviceState *owner, const char *path,
     }
     PlaySkin *s = g_new0(PlaySkin, 1);
     s->model_label = model_label;
+    s->rotary_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL,
+                                   play_skin_rotary_timeout, s);
     /* The stock UI uses #111111 for its selected-row fill. Preserve black
      * and white while lifting dark EVE output enough to distinguish it on a
      * desktop display. The raw values remain in RAM_G and EVE snapshots. */
@@ -459,6 +516,7 @@ PlaySkin *play_skin_new(DeviceState *owner, const char *path,
         error_report("Play skin: cannot decompress %s", path);
         g_free(s->background);
         g_free(s->ram_g);
+        timer_free(s->rotary_timer);
         g_free(s);
         return NULL;
     }
@@ -523,4 +581,28 @@ void play_skin_button(PlaySkin *s, unsigned channel, bool down)
     if (!s || channel >= 12) return;
     s->button_active[channel] = down;
     s->dirty = true;
+}
+
+void play_skin_rotary(PlaySkin *s, int knob, int direction, bool held)
+{
+    if (!s || knob < -1 || knob >= 15 || !direction) return;
+    s->rotary_knob = knob;
+    s->rotary_direction = direction;
+    s->rotary_active = true;
+    s->rotary_held = held;
+    s->dirty = true;
+    if (held) {
+        timer_del(s->rotary_timer);
+    } else {
+        timer_mod(s->rotary_timer,
+                  qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 220);
+    }
+}
+
+void play_skin_rotary_release(PlaySkin *s)
+{
+    if (!s || !s->rotary_held) return;
+    s->rotary_held = false;
+    timer_mod(s->rotary_timer,
+              qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 220);
 }

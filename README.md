@@ -9,7 +9,10 @@ used by QEMU's build system and by optional diagnostic tests.
 supported by Polyend. Polyend, Play, and Play+ are trademarks of Polyend. Their names are used
 here only to identify compatible hardware.
 
-![PlayEmu running Play+ stock firmware with the native faceplate](docs/images/playemu-play-plus.png)
+![Moth running in the Play+ emulator with the native faceplate](docs/images/playemu-play-plus.png)
+
+The screenshot uses Moth's generated test project and contains no Polyend
+firmware or factory SD content.
 
 The project supplies emulator code and an unbranded faceplate. It does **not**
 ship Polyend firmware, factory SD files, projects, samples, or presets. Owners
@@ -168,14 +171,17 @@ To build an image manually:
 ## Faceplate controls
 
 - Left click and hold a pad or button to press it. Right click toggles a
-  latch; right click again or press Escape to release it. Orange marks active
-  controls.
+  latch; right click again or press Escape to release it. Pressed or latched
+  pads fill orange, and active buttons fill orange with a bright border.
 - Computer Shift holds the Play Shift button. Number keys `1` through `0`
-  trigger the first ten left keypad scancodes.
+  trigger the first ten left keypad scancodes. The Shift button on the
+  faceplate lights while computer Shift is held.
 - Click the left or right half of an encoder for one step. Hold and drag for
   repeated steps; the mouse wheel also turns it. The **outlined center of the
   main encoder** is its push area. Fixed vertical lines on the fifteen knobs
   mark their left and right click halves; they do not show a knob value.
+  The clicked half lights orange during a drag and briefly after a turn.
+  Pushing the main encoder lights its outlined center.
 - The lower-left faceplate label identifies the emulated Play model.
 
 The faceplate uses measured geometry from the supplied line art, a

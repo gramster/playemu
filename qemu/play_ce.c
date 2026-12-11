@@ -445,6 +445,8 @@ typedef struct PlayRTMachine {
     uint32_t analog_regs[18];
     MemoryRegion ccm;
     uint32_t ccm_regs[0x90 / 4];
+    MemoryRegion iomuxc_gpr;
+    uint32_t iomuxc_gpr_regs[0x48 / 4];
     MemoryRegion semc;
     uint32_t semc_regs[64];
     bool semc_ip_done;
@@ -2819,6 +2821,28 @@ static const MemoryRegionOps play_rt_misc0_ops = {
     .valid.max_access_size = 4,
 };
 
+static uint64_t play_rt_iomuxc_gpr_read(void *opaque, hwaddr offset,
+                                        unsigned size)
+{
+    PlayRTMachine *s = opaque;
+    return s->iomuxc_gpr_regs[offset >> 2];
+}
+
+static void play_rt_iomuxc_gpr_write(void *opaque, hwaddr offset,
+                                     uint64_t value, unsigned size)
+{
+    PlayRTMachine *s = opaque;
+    s->iomuxc_gpr_regs[offset >> 2] = value;
+}
+
+static const MemoryRegionOps play_rt_iomuxc_gpr_ops = {
+    .read = play_rt_iomuxc_gpr_read,
+    .write = play_rt_iomuxc_gpr_write,
+    .endianness = DEVICE_NATIVE_ENDIAN,
+    .valid.min_access_size = 4,
+    .valid.max_access_size = 4,
+};
+
 static bool play_rt_is_pll(hwaddr group)
 {
     switch (group) {
@@ -4289,6 +4313,11 @@ static void play_rt_common_init(MachineState *machine, hwaddr image_base)
                           s, "play-rt.ccm", sizeof(s->ccm_regs));
     memory_region_add_subregion_overlap(get_system_memory(), 0x400fc000,
                                         &s->ccm, 1);
+    memory_region_init_io(&s->iomuxc_gpr, OBJECT(machine),
+                          &play_rt_iomuxc_gpr_ops, s, "play-rt.iomuxc-gpr",
+                          sizeof(s->iomuxc_gpr_regs));
+    memory_region_add_subregion_overlap(get_system_memory(), 0x400ac000,
+                                        &s->iomuxc_gpr, 1);
     if (getenv("PLAY_BOOTLOADER_CLOCKS")) {
         /* Development images entered through the Polyend loader inherit a
          * safe FlexSPI clock root and gated PFD2. A raw -kernel image has no

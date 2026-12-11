@@ -174,7 +174,9 @@ To build an image manually:
   trigger the first ten left keypad scancodes.
 - Click the left or right half of an encoder for one step. Hold and drag for
   repeated steps; the mouse wheel also turns it. The **outlined center of the
-  main encoder** is its push area.
+  main encoder** is its push area. Fixed vertical lines on the fifteen knobs
+  mark their left and right click halves; they do not show a knob value.
+- The lower-left faceplate label identifies the emulated Play model.
 
 The faceplate uses measured geometry from the supplied line art, a
 logo-free redraw, and photo-derived colors. The native 1536×1040 view crops

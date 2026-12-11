@@ -2793,7 +2793,8 @@ static void play_k66_init(MachineState *machine)
     s->input_handler = qemu_input_handler_register(core, &play_k66_input_handler);
     qemu_input_handler_activate(s->input_handler);
     if (getenv("PLAY_SKIN_PATH")) {
-        play_skin = play_skin_new(core, getenv("PLAY_SKIN_PATH"));
+        play_skin = play_skin_new(core, getenv("PLAY_SKIN_PATH"),
+                                  "PLAY K66 EMULATOR");
     }
 }
 
@@ -4432,7 +4433,9 @@ static void play_rt_common_init(MachineState *machine, hwaddr image_base)
     s->input_handler = qemu_input_handler_register(core, &play_rt_input_handler);
     qemu_input_handler_activate(s->input_handler);
     if (getenv("PLAY_SKIN_PATH")) {
-        play_skin = play_skin_new(core, getenv("PLAY_SKIN_PATH"));
+        play_skin = play_skin_new(core, getenv("PLAY_SKIN_PATH"),
+                                  image_base == 0x60030000u ?
+                                  "PLAY+ EMULATOR" : "PLAY RT EMULATOR");
     }
 }
 

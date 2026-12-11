@@ -108,8 +108,6 @@ def build(texture_path: Path) -> np.ndarray:
     cv2.circle(img, (ec[0] + 2, ec[1] + 3), ew // 2, bgr((8, 10, 12)), -1, cv2.LINE_AA)
     cv2.circle(img, ec, ew // 2 - 3, bgr((37, 42, 44)), -1, cv2.LINE_AA)
     cv2.circle(img, ec, ew // 2 - 8, bgr((47, 53, 55)), 2, cv2.LINE_AA)
-    cv2.line(img, (ec[0], ec[1] - ew // 2 + 7),
-             (ec[0], ec[1] - ew // 2 + 16), bgr((178, 183, 184)), 2, cv2.LINE_AA)
 
     names = ((("Master Volume", "Limiter"), ("Note", "Microtune"),
               ("Sample", "Folder"), ("Reverb Send", "Delay Send"),
@@ -128,8 +126,10 @@ def build(texture_path: Path) -> np.ndarray:
             cv2.circle(img, (cx + 2, cy + 3), r, bgr((8, 10, 12)), -1, cv2.LINE_AA)
             cv2.circle(img, (cx, cy), r - 2, bgr((30, 35, 38)), -1, cv2.LINE_AA)
             cv2.circle(img, (cx, cy), r - 7, bgr((47, 53, 55)), 2, cv2.LINE_AA)
-            cv2.line(img, (cx, cy - r + 6), (cx, cy - r + 15),
-                     bgr((164, 172, 174)), 2, cv2.LINE_AA)
+            # A fixed diameter marks the two click halves without implying
+            # that the knob's value or physical angle is being tracked.
+            cv2.line(img, (cx, cy - r + 9), (cx, cy + r - 9),
+                     bgr((121, 130, 132)), 2, cv2.LINE_AA)
             label_lines(img, names[row][col], cx, y + 83)
 
     for row, py in enumerate(PAD_Y):

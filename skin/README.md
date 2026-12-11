@@ -32,7 +32,9 @@ screen, so the native skin copies every display pixel exactly once. On a
 1920×1080 desktop the native QEMU panel trims unused top and bottom margins
 to retain native resolution and all control labels. The displayed surface is
 1536×1040, with the top 80 and bottom 8 pixels cropped. The main encoder's
-push area is outlined; its left and right outer halves rotate it.
+push area is outlined; its left and right outer halves rotate it. The fifteen
+knobs have fixed diameter guides for their click halves, with no position
+indicators. QEMU adds the active model's label at the lower left at runtime.
 
 The photo supplied charcoal brushed metal, dark button and knob tones, pale
 pad caps, and the muted orange accent. Sampled median RGBs were approximately

@@ -35,6 +35,7 @@ typedef struct PlayEveContext {
 
 struct PlaySkin {
     QemuConsole *con;
+    const char *model_label;
     uint8_t *background;
     uint32_t *background_argb;
     uint8_t *ram_g;
@@ -309,6 +310,27 @@ static void play_skin_rect(uint32_t *dst, int stride, int x, int y, int w, int h
     }
 }
 
+static void play_skin_model_label(uint32_t *dst, int stride, const char *label)
+{
+    const int x = 40, y = 1077;
+    size_t chars = strlen(label);
+    int width = 16 * chars + 16;
+    play_skin_rect(dst, stride, x, y, width, 38, 14, 18, 21);
+    play_skin_rect(dst, stride, x, y, width, 2, 105, 116, 120);
+    for (size_t i = 0; i < chars; i++) {
+        unsigned char ch = (unsigned char)label[i] & 127u;
+        for (int row = 0; row < 16; row++) {
+            uint8_t bits = vgafont16[ch * 16u + row];
+            for (int col = 0; col < 8; col++) {
+                if (bits & (0x80u >> col)) {
+                    play_skin_rect(dst, stride, x + 8 + i * 16 + col * 2,
+                                   y + 4 + row * 2, 2, 2, 232, 236, 237);
+                }
+            }
+        }
+    }
+}
+
 static void play_skin_update(void *opaque)
 {
     PlaySkin *s = opaque;
@@ -378,6 +400,7 @@ static void play_skin_update(void *opaque)
     play_skin_rect(dst, stride, push_x + push_w - 2, push_y, 2, push_h, 218, 131, 75);
     play_skin_rect(dst, stride, push_x, push_y, push_w, 2, 218, 131, 75);
     play_skin_rect(dst, stride, push_x, push_y + push_h - 2, push_w, 2, 218, 131, 75);
+    play_skin_model_label(dst, stride, s->model_label);
     dpy_gfx_update(s->con, 0, 0, SKIN_W, VIEW_H);
     s->dirty = false;
 }
@@ -392,7 +415,8 @@ static const GraphicHwOps play_skin_ops = {
     .gfx_update = play_skin_update,
 };
 
-PlaySkin *play_skin_new(DeviceState *owner, const char *path)
+PlaySkin *play_skin_new(DeviceState *owner, const char *path,
+                        const char *model_label)
 {
     g_autofree char *compressed = NULL;
     gsize size = 0;
@@ -406,6 +430,7 @@ PlaySkin *play_skin_new(DeviceState *owner, const char *path)
         return NULL;
     }
     PlaySkin *s = g_new0(PlaySkin, 1);
+    s->model_label = model_label;
     /* The stock UI uses #111111 for its selected-row fill. Preserve black
      * and white while lifting dark EVE output enough to distinguish it on a
      * desktop display. The raw values remain in RAM_G and EVE snapshots. */

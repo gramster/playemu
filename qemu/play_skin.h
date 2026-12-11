@@ -23,7 +23,8 @@ static inline unsigned play_rom_font_width(unsigned handle)
     return (play_rom_font_height(handle) + 1u) / 2u;
 }
 
-PlaySkin *play_skin_new(DeviceState *owner, const char *path);
+PlaySkin *play_skin_new(DeviceState *owner, const char *path,
+                        const char *model_label);
 void play_skin_eve_swap(PlaySkin *skin, const uint8_t *mem, unsigned dl_bytes);
 void play_skin_set_font(PlaySkin *skin, unsigned handle, unsigned source,
                         unsigned fmt, unsigned stride, unsigned width,

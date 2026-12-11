@@ -462,6 +462,7 @@ typedef struct PlayRTMachine {
     bool usb1_host_reset_sent;
     bool usb1_host_setup_sent;
     unsigned usb1_host_stage;
+    uint32_t usb1_host_ep0_done;
     bool usb1_host_configured;
     uint8_t usb1_device_descriptor[18];
     bool usb1_device_descriptor_seen;
@@ -3962,6 +3963,14 @@ static void play_rt_usb1_host_reset(void *opaque)
         return;
     }
     if (s->usb1_host_stage < 3) {
+        if (s->usb1_regs[0x144 / 4] & 0x40u) {
+            /* Let the guest acknowledge bus reset and rebuild endpoint
+             * queue heads before writing the first SETUP packet. A busy
+             * application may service the reset much later than a probe. */
+            timer_mod(s->usb1_host_timer,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1000000);
+            return;
+        }
         uint32_t qh = s->usb1_regs[0x158 / 4] & ~0x7ffu;
         static const uint8_t setup[3][8] = {
             { 0x80, 6, 0, 1, 0, 0, 18, 0 }, /* device descriptor */
@@ -3979,6 +3988,7 @@ static void play_rt_usb1_host_reset(void *opaque)
         s->usb1_regs[0x1ac / 4] |= 1; /* EP0 setup packet pending */
         s->usb1_regs[0x144 / 4] |= 1; /* USB interrupt */
         s->usb1_host_setup_sent = true;
+        s->usb1_host_ep0_done = 0;
         s->usb1_host_stage++;
     }
     play_rt_usb1_irq(s);
@@ -4164,10 +4174,12 @@ static void play_rt_usb1_write(void *opaque, hwaddr offset,
         break;
     case 0x1bc: /* EPCOMPLETE */
         *reg &= ~value;
+        s->usb1_host_ep0_done |= value & 0x10001u;
         if (s->usb1_host_present && s->usb1_host_stage < 3 &&
             ((s->usb1_host_stage == 1 &&
-              (value & 0x10001) == 0x10001) ||
-             (s->usb1_host_stage == 2 && (value & 0x10000)))) {
+              (s->usb1_host_ep0_done & 0x10001u) == 0x10001u) ||
+             (s->usb1_host_stage == 2 &&
+              (s->usb1_host_ep0_done & 0x10000u)))) {
             timer_mod(s->usb1_host_timer,
                       qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1000000);
         } else if (s->usb1_host_stage == 3 && (value & 0x10000)) {

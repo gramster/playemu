@@ -212,7 +212,7 @@ play_sd_setup
 mkdir -p "$data_dir/qemu-tmp"
 export TMPDIR="$data_dir/qemu-tmp"
 
-case "$(uname -s)" in Darwin) display=cocoa,show-cursor=on ;; *) display=sdl ;; esac
+case "$(uname -s)" in Darwin) display=cocoa,show-cursor=on,zoom-to-fit=on ;; *) display=sdl ;; esac
 (( headless )) && display=none
 cmd=("$qemu" -M "$machine" -display "$display" -monitor none
      -kernel "$firmware" -drive "if=sd,format=raw,file=$image,snapshot=$snapshot")

@@ -365,14 +365,18 @@ static void play_skin_update(void *opaque)
         const uint8_t *b = a + 3;
         uint8_t rgb[3] = {(a[0] + b[0]) / 2, (a[1] + b[1]) / 2,
                           (a[2] + b[2]) / 2};
-        if (rgb[0] || rgb[1] || rgb[2]) {
+        unsigned peak = MAX(rgb[0], MAX(rgb[1], rgb[2]));
+        if (peak >= 8u) {
+            unsigned lit_r = MIN(255u, (unsigned)rgb[0] * 8u);
+            unsigned lit_g = MIN(255u, (unsigned)rgb[1] * 8u);
+            unsigned lit_b = MIN(255u, (unsigned)rgb[2] * 8u);
             for (int py = MAX(y + 4, CROP_TOP);
                  py < MIN(y + h - 4, CROP_TOP + VIEW_H); py++) {
                 for (int px = x + 4; px < x + w - 4; px++) {
                     uint32_t old = dst[(py - CROP_TOP) * stride + px];
-                    unsigned r = (((old >> 16) & 255) * 3 + rgb[0] * 5) / 8;
-                    unsigned g = (((old >> 8) & 255) * 3 + rgb[1] * 5) / 8;
-                    unsigned bl = ((old & 255) * 3 + rgb[2] * 5) / 8;
+                    unsigned r = (((old >> 16) & 255) + lit_r * 7u) / 8u;
+                    unsigned g = (((old >> 8) & 255) + lit_g * 7u) / 8u;
+                    unsigned bl = ((old & 255) + lit_b * 7u) / 8u;
                     dst[(py - CROP_TOP) * stride + px] =
                         0xff000000u | r << 16 | g << 8 | bl;
                 }

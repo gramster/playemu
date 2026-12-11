@@ -2333,13 +2333,16 @@ static uint64_t play_sd_read(void *opaque, hwaddr offset, unsigned size)
     } else if (offset == 0x30 && sd->is_k66) {
         uint64_t present = 0;
 
-        /* The K66 eSDHC reasserts BRR after each 16-word watermark.
-         * QEMU's generic SDHCI raises it only once per 512-byte block,
+        /* The K66 eSDHC reasserts BRR/BWR after each 16-word watermark.
+         * QEMU's generic SDHCI raises each only once per 512-byte block,
          * although its data port remains ready for the remaining words. */
         memory_region_dispatch_read(mr, 0x24, &present, MO_32 | MO_LE,
                                     MEMTXATTRS_UNSPECIFIED);
         if (present & 0x800u) {
             value |= 0x20u;
+        }
+        if (present & 0x400u) {
+            value |= 0x10u;
         }
     } else if (offset == 0x44) {
         value = sd->guest_wml;

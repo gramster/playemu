@@ -130,6 +130,18 @@ The CLI overrides menu settings without changing them:
 
 ## SD folders and images
 
+Raw third-party RT/Play+ application images may expect the clock state left
+by the device bootloader. For Moth development images, opt in to that handoff
+when running without the Polyend bootloader:
+
+```sh
+PLAY_BOOTLOADER_CLOCKS=1 ./run-panel.sh play-rt --firmware /path/to/moth-rt.bin
+PLAY_BOOTLOADER_CLOCKS=1 ./run-panel.sh play-plus --firmware /path/to/moth-plus.bin
+```
+
+This sets the FlexSPI root and gates SEMC PFD2 before the image starts. Stock
+firmware can continue to use the default emulator clock state.
+
 `--sd` accepts an existing raw FAT image or a folder. A folder is formatted
 into a power of two sized FAT32 image (minimum 256 MiB) under the durable user
 data directory. QEMU sees a real SD card. On macOS, the formatter uses the

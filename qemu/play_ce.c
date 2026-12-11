@@ -3488,9 +3488,10 @@ static uint64_t play_rt_gpio1_read(void *opaque, hwaddr offset, unsigned size)
     PlayRTMachine *s = opaque;
     uint32_t value = s->gpio1_regs[offset >> 2];
 
-    if (offset == 0) {
+    if (offset == 0 || offset == 8) {
         /* Stock scans the shared 12-way button mux using GPIO2 select pins
-         * 25,24,16,17, then reads active-low GPIO1 pin 14. */
+         * 25,24,16,17, then reads active-low GPIO1 pin 14. The SDK reads
+         * PSR (+8), while the older modeled stock path reads DR (+0). */
         unsigned code = ((s->gpio2_regs[0] >> 25) & 1) |
                         (((s->gpio2_regs[0] >> 24) & 1) << 1) |
                         (((s->gpio2_regs[0] >> 16) & 1) << 2) |
@@ -4170,6 +4171,13 @@ static void play_rt_common_init(MachineState *machine, hwaddr image_base)
                           s, "play-rt.ccm", sizeof(s->ccm_regs));
     memory_region_add_subregion_overlap(get_system_memory(), 0x400fc000,
                                         &s->ccm, 1);
+    if (getenv("PLAY_BOOTLOADER_CLOCKS")) {
+        /* Development images entered through the Polyend loader inherit a
+         * safe FlexSPI clock root and gated PFD2. A raw -kernel image has no
+         * loader, so opt in to that handoff state for application probes. */
+        s->ccm_regs[0x1c / 4] = 1u << 29;
+        s->analog_regs[0x100 / 16] = 0x800000u;
+    }
     memory_region_init_io(&s->semc, OBJECT(machine), &play_rt_semc_ops,
                           s, "play-rt.semc", 0x100);
     memory_region_add_subregion_overlap(get_system_memory(), 0x402f0000,

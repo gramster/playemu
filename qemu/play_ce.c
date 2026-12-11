@@ -453,6 +453,11 @@ typedef struct PlayRTMachine {
     PlaySDController usdhc1;
     MemoryRegion dwt;
     uint32_t dwt_ctrl;
+    MemoryRegion gpt1;
+    uint32_t gpt1_cr;
+    uint32_t gpt1_pr;
+    uint32_t gpt1_base_count;
+    int64_t gpt1_base_ns;
     PlayRTI2CBus i2c[2];
     PlayRTADC adc[2];
     MemoryRegion enc1;
@@ -2773,6 +2778,53 @@ static const MemoryRegionOps play_rt_dwt_ops = {
     .valid.max_access_size = 4,
 };
 
+static uint32_t play_rt_gpt1_count(PlayRTMachine *s)
+{
+    if (!(s->gpt1_cr & 1u)) {
+        return s->gpt1_base_count;
+    }
+    int64_t elapsed = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) -
+                      s->gpt1_base_ns;
+    uint64_t ticks = (uint64_t)(elapsed < 0 ? 0 : elapsed) * 24u /
+                     (1000u * (1u + (s->gpt1_pr & 0xfffu)));
+    return s->gpt1_base_count + (uint32_t)ticks;
+}
+
+static uint64_t play_rt_gpt1_read(void *opaque, hwaddr offset, unsigned size)
+{
+    PlayRTMachine *s = opaque;
+    switch (offset) {
+    case 0: return s->gpt1_cr;
+    case 4: return s->gpt1_pr;
+    case 0x24: return play_rt_gpt1_count(s);
+    default: return 0;
+    }
+}
+
+static void play_rt_gpt1_write(void *opaque, hwaddr offset,
+                               uint64_t value, unsigned size)
+{
+    PlayRTMachine *s = opaque;
+    if (offset == 0) {
+        uint32_t old_count = play_rt_gpt1_count(s);
+        s->gpt1_cr = value;
+        s->gpt1_base_count = value & 1u ? old_count : 0u;
+        s->gpt1_base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    } else if (offset == 4) {
+        s->gpt1_base_count = play_rt_gpt1_count(s);
+        s->gpt1_base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        s->gpt1_pr = value;
+    }
+}
+
+static const MemoryRegionOps play_rt_gpt1_ops = {
+    .read = play_rt_gpt1_read,
+    .write = play_rt_gpt1_write,
+    .endianness = DEVICE_NATIVE_ENDIAN,
+    .valid.min_access_size = 4,
+    .valid.max_access_size = 4,
+};
+
 static uint64_t play_rt_lpi2c_read(void *opaque, hwaddr offset,
                                    unsigned size)
 {
@@ -3966,6 +4018,10 @@ static void play_rt_common_init(MachineState *machine, hwaddr image_base)
                           s, "play-rt.dwt", 8);
     memory_region_add_subregion_overlap(&s->armv7m.container, 0xe0001000,
                                         &s->dwt, 2);
+    memory_region_init_io(&s->gpt1, OBJECT(machine), &play_rt_gpt1_ops,
+                          s, "play-rt.gpt1", 0x28);
+    memory_region_add_subregion_overlap(get_system_memory(), 0x401ec000,
+                                        &s->gpt1, 1);
     for (unsigned i = 0; i < 2; i++) {
         PlayRTI2CBus *bus = &s->i2c[i];
         bus->bus_index = i + 1;

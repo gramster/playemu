@@ -935,7 +935,44 @@ static void play_eve_process_cmd(uint8_t *mem, uint16_t *read_pos,
     static bool font_set[32];
 
     while (*read_pos != write_pos && limit--) {
+        unsigned available = (write_pos - *read_pos) & 0xfff;
+        if (available < 4) {
+            break;
+        }
         uint32_t word = play_eve_cmd_word(mem, *read_pos);
+        unsigned needed = 4;
+        switch (word) {
+        case 0xffffff1d: /* CMD_MEMCPY */
+        case 0xffffff1b: /* CMD_MEMSET */
+        case 0xffffff3b: /* CMD_SETFONT2 */
+        case 0xffffff43: /* CMD_SETBITMAP */
+            needed = 16;
+            break;
+        case 0xffffff1e: /* CMD_APPEND */
+        case 0xffffff1c: /* CMD_MEMZERO */
+            needed = 12;
+            break;
+        case 0xffffff0c: { /* CMD_TEXT has a padded NUL string. */
+            needed = 0;
+            if (available >= 16) {
+                for (unsigned i = 12; i < available && i < 268; i++) {
+                    if (!mem[0x308000 + ((*read_pos + i) & 0xfff)]) {
+                        needed = (i + 4) & ~3u;
+                        break;
+                    }
+                }
+            }
+            if (!needed) {
+                return;
+            }
+            break;
+        }
+        default:
+            break;
+        }
+        if (available < needed) {
+            break;
+        }
         *read_pos = (*read_pos + 4) & 0xfff;
         if (word == 0xffffff00) { /* CMD_DLSTART */
             *dl_offset = 0;
@@ -1086,6 +1123,31 @@ static void play_eve_process_cmd(uint8_t *mem, uint16_t *read_pos,
     mem[0x3020f9] = *read_pos >> 8;
     mem[0x3020fa] = 0;
     mem[0x3020fb] = 0;
+}
+
+/* FT81x REG_CMDB_WRITE is a byte stream into the same RAM_CMD ring. The
+ * controller owns REG_CMD_WRITE and consumes complete commands as they
+ * arrive; REG_CMDB_SPACE reports the ring's remaining room. */
+static void play_eve_cmdb_byte(uint8_t *mem, uint16_t *read_pos,
+                               uint16_t *dl_offset, unsigned *swaps,
+                               const char *name, uint32_t address,
+                               uint8_t value)
+{
+    unsigned index = address - 0x302578;
+    uint16_t write_pos = mem[0x3020fc] | (mem[0x3020fd] << 8);
+    mem[0x308000 + ((write_pos + index) & 0xfff)] = value;
+    if (index != 3) {
+        return;
+    }
+    write_pos = (write_pos + 4) & 0xfff;
+    mem[0x3020fc] = write_pos;
+    mem[0x3020fd] = write_pos >> 8;
+    play_eve_process_cmd(mem, read_pos, write_pos, dl_offset, swaps, name);
+    unsigned used = (write_pos - *read_pos) & 0xfff;
+    uint32_t space = 4092 - used;
+    for (unsigned i = 0; i < 4; i++) {
+        mem[0x302574 + i] = space >> (8 * i);
+    }
 }
 
 static uint64_t play_k66_mcg_read(void *opaque, hwaddr offset, unsigned size)
@@ -1549,6 +1611,12 @@ static uint8_t play_k66_eve_transfer(PlayK66Machine *s, uint8_t byte)
     } else if (s->spi2_transaction_write) {
         addr = s->spi2_transaction_addr + index - 3;
         if (addr < 4 * MiB) {
+            if (addr >= 0x302578 && addr <= 0x30257b) {
+                play_eve_cmdb_byte(s->eve_mem, &s->eve_cmd_read,
+                                   &s->eve_dl_offset, &s->eve_swaps,
+                                   "play-k66.eve", addr, byte);
+                return 0;
+            }
             s->eve_mem[addr] = byte;
             if (addr == 0x302054 && byte) {
                 s->eve_swaps++;
@@ -2503,6 +2571,8 @@ static void play_k66_init(MachineState *machine)
     s->gpio_d_pdor = 1u << 15; /* EVE CS# deasserted at reset. */
     s->eve_mem = g_malloc0(4 * MiB);
     s->eve_mem[0x302000] = 0x7c; /* FT81x REG_ID. */
+    s->eve_mem[0x302574] = 0xfc; /* REG_CMDB_SPACE = 4092. */
+    s->eve_mem[0x302575] = 0x0f;
 
     create_unimplemented_device("play-k66.peripherals", 0x40000000, 0x01000000);
     play_midi_init(&s->midi, machine, core, false);
@@ -3137,6 +3207,12 @@ static const MemoryRegionOps play_rt_enc1_ops = {
 static void play_rt_eve_write(PlayRTLPSPI *spi, uint32_t addr, uint8_t byte)
 {
     if (addr >= 4 * MiB) {
+        return;
+    }
+    if (addr >= 0x302578 && addr <= 0x30257b) {
+        play_eve_cmdb_byte(spi->eve_mem, &spi->eve_cmd_read,
+                           &spi->eve_dl_offset, &spi->swaps,
+                           "play-rt.eve", addr, byte);
         return;
     }
     spi->eve_mem[addr] = byte;
@@ -4034,6 +4110,8 @@ static void play_rt_common_init(MachineState *machine, hwaddr image_base)
     s->gpio1_regs[0] = 1u << 28; /* FT81x chip select idles high. */
     s->lpspi3.eve_mem = g_malloc0(4 * MiB);
     s->lpspi3.eve_mem[0x302000] = 0x7c; /* FT81x REG_ID. */
+    s->lpspi3.eve_mem[0x302574] = 0xfc; /* REG_CMDB_SPACE = 4092. */
+    s->lpspi3.eve_mem[0x302575] = 0x0f;
 
     play_ram(&s->qspi, "play-rt.qspi", 0x60000000, 32 * MiB);
     play_ram(&s->itcm, "play-rt.itcm", 0, 512 * KiB);

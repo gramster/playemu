@@ -429,10 +429,14 @@ typedef struct PlayRTMachine {
     MemoryRegion osc;
     MemoryRegion misc0;
     MemoryRegion analog;
-    uint32_t analog_regs[16];
+    uint32_t analog_regs[18];
+    MemoryRegion ccm;
+    uint32_t ccm_regs[0x90 / 4];
     MemoryRegion semc;
     uint32_t semc_regs[64];
     bool semc_ip_done;
+    bool semc_ip_error;
+    unsigned semc_ip_stage;
     MemoryRegion dcdc;
     uint32_t dcdc_regs[4];
     MemoryRegion usb1;
@@ -2649,8 +2653,22 @@ static uint64_t play_rt_analog_read(void *opaque, hwaddr offset,
     hwaddr group = offset & ~0xf;
     uint32_t value = s->analog_regs[group >> 4];
 
+    if (group == 0x100) {
+        /* PFD outputs become stable when their fraction is valid and ungated. */
+        for (unsigned i = 0; i < 4; i++) {
+            uint32_t shift = i * 8u;
+            uint32_t frac = (value >> shift) & 0x3fu;
+            if (frac >= 12u && frac <= 35u && !(value & (0x80u << shift))) {
+                value |= 0x40u << shift;
+            }
+        }
+    }
+
     bool powered = (group == 0x10 || group == 0x20) ?
                    (value & 0x1000) : !(value & 0x1000);
+    if (group == 0x30) {
+        powered = (value & 0x2000) && !(value & 0x1000);
+    }
 
     if (play_rt_is_pll(group) && powered) {
         value |= 0x80000000; /* LOCK once powered. */
@@ -2673,6 +2691,8 @@ static void play_rt_analog_write(void *opaque, hwaddr offset,
     }
     if (play_rt_is_pll(group)) {
         *reg &= ~0x80000000; /* LOCK is read-only. */
+    } else if (group == 0x100) {
+        *reg &= ~0x40404040u; /* PFD STABLE bits are read-only. */
     }
 }
 
@@ -2684,15 +2704,45 @@ static const MemoryRegionOps play_rt_analog_ops = {
     .valid.max_access_size = 4,
 };
 
+static uint64_t play_rt_ccm_read(void *opaque, hwaddr offset, unsigned size)
+{
+    PlayRTMachine *s = opaque;
+    if (offset == 0x48) {
+        return 0; /* Divider handshake completes synchronously. */
+    }
+    return s->ccm_regs[offset >> 2];
+}
+
+static void play_rt_ccm_write(void *opaque, hwaddr offset,
+                              uint64_t value, unsigned size)
+{
+    PlayRTMachine *s = opaque;
+    if (offset != 0x48) {
+        s->ccm_regs[offset >> 2] = value;
+    }
+}
+
+static const MemoryRegionOps play_rt_ccm_ops = {
+    .read = play_rt_ccm_read,
+    .write = play_rt_ccm_write,
+    .endianness = DEVICE_NATIVE_ENDIAN,
+    .valid.min_access_size = 4,
+    .valid.max_access_size = 4,
+};
+
 static uint64_t play_rt_semc_read(void *opaque, hwaddr offset, unsigned size)
 {
     PlayRTMachine *s = opaque;
 
     if (offset == 0x3c) {
-        return s->semc_ip_done ? 1 : 0;
+        return (s->semc_ip_done ? 1u : 0u) |
+               (s->semc_ip_error ? 2u : 0u);
     }
     if (offset == 0xc0) {
         return 1; /* STS0.IDLE */
+    }
+    if (offset == 0xfc && getenv("PLAY_SEMC_STRICT")) {
+        return s->semc_ip_stage; /* Emulator-only probe counter. */
     }
     return s->semc_regs[offset >> 2];
 }
@@ -2706,13 +2756,33 @@ static void play_rt_semc_write(void *opaque, hwaddr offset,
         if (value & 1) {
             s->semc_ip_done = false; /* W1C */
         }
+        if (value & 2) {
+            s->semc_ip_error = false;
+        }
     } else {
         s->semc_regs[offset >> 2] = value;
         if (offset == 0) {
             s->semc_regs[0] &= ~1u; /* MCR software reset self-clears. */
+            if (value & 1u) {
+                s->semc_ip_stage = 0;
+                s->semc_ip_error = false;
+            }
         }
         if (offset == 0x9c && (value >> 16) == 0xa55a) {
             s->semc_ip_done = true;
+            if (getenv("PLAY_SEMC_STRICT")) {
+                static const uint8_t expected[4] = { 15u, 12u, 12u, 10u };
+                unsigned stage = s->semc_ip_stage;
+                uint32_t address = stage < 4u ? 0x80000000u : 0x81000000u;
+                if (stage >= 8u || s->semc_regs[0x90 / 4] != address ||
+                    (value & 0xffffu) != expected[stage & 3u] ||
+                    ((stage & 3u) == 3u &&
+                     s->semc_regs[0xa0 / 4] != 0x30u)) {
+                    s->semc_ip_error = true;
+                } else {
+                    s->semc_ip_stage++;
+                }
+            }
         }
     }
 }
@@ -4012,9 +4082,13 @@ static void play_rt_common_init(MachineState *machine, hwaddr image_base)
     memory_region_add_subregion_overlap(get_system_memory(), 0x400d8150,
                                         &s->misc0, 1);
     memory_region_init_io(&s->analog, OBJECT(machine), &play_rt_analog_ops,
-                          s, "play-rt.analog-plls", 0x100);
+                          s, "play-rt.analog-plls", 0x120);
     memory_region_add_subregion_overlap(get_system_memory(), 0x400d8000,
                                         &s->analog, 1);
+    memory_region_init_io(&s->ccm, OBJECT(machine), &play_rt_ccm_ops,
+                          s, "play-rt.ccm", sizeof(s->ccm_regs));
+    memory_region_add_subregion_overlap(get_system_memory(), 0x400fc000,
+                                        &s->ccm, 1);
     memory_region_init_io(&s->semc, OBJECT(machine), &play_rt_semc_ops,
                           s, "play-rt.semc", 0x100);
     memory_region_add_subregion_overlap(get_system_memory(), 0x402f0000,

@@ -453,6 +453,8 @@ typedef struct PlayRTMachine {
     PlaySDController usdhc1;
     MemoryRegion dwt;
     uint32_t dwt_ctrl;
+    uint32_t dwt_base_count;
+    int64_t dwt_base_ns;
     MemoryRegion gpt1;
     uint32_t gpt1_cr;
     uint32_t gpt1_pr;
@@ -2757,8 +2759,13 @@ static uint64_t play_rt_dwt_read(void *opaque, hwaddr offset, unsigned size)
     if (offset == 0) {
         return s->dwt_ctrl;
     }
+    if (!(s->dwt_ctrl & 1u)) {
+        return s->dwt_base_count;
+    }
     /* DWT_CYCCNT runs from the 600 MHz CPU clock, wrapping at 32 bits. */
-    return (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1000) * 600;
+    int64_t elapsed = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->dwt_base_ns;
+    return s->dwt_base_count + (uint32_t)((uint64_t)(elapsed < 0 ? 0 : elapsed) *
+                                          600u / 1000u);
 }
 
 static void play_rt_dwt_write(void *opaque, hwaddr offset,
@@ -2766,7 +2773,12 @@ static void play_rt_dwt_write(void *opaque, hwaddr offset,
 {
     PlayRTMachine *s = opaque;
     if (offset == 0) {
+        s->dwt_base_count = play_rt_dwt_read(s, 4, 4);
+        s->dwt_base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
         s->dwt_ctrl = value;
+    } else if (offset == 4) {
+        s->dwt_base_count = value;
+        s->dwt_base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     }
 }
 

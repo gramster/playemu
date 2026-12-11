@@ -645,10 +645,10 @@ static void play_midi_init(PlayMidiUart *s, MachineState *machine,
                            DeviceState *core, bool rt)
 {
     s->rt = rt;
-    s->irq = qdev_get_gpio_in(core, rt ? 24 : 66);
+    s->irq = qdev_get_gpio_in(core, rt ? 23 : 66);
     memory_region_init_io(&s->mr, OBJECT(machine),
                           rt ? &play_midi_rt_ops : &play_midi_k66_ops,
-                          s, rt ? "play-rt.lpuart5" : "play-k66.uart4",
+                          s, rt ? "play-rt.lpuart4" : "play-k66.uart4",
                           rt ? 0x30 : 0x10);
     memory_region_add_subregion_overlap(get_system_memory(),
                                         rt ? 0x40190000 : 0x400ea000,

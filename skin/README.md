@@ -28,10 +28,9 @@ the line image found exactly 160 rectangular pad outlines; rounded borders
 and anti-aliasing make individual bounds uncertain by about 1–2 source pixels.
 The display's active area is set inside its measured outline at a 480×360
 source-equivalent rectangle. Scaling all geometry by 2/3 gives a 320×240 EVE
-screen, so the native skin copies every display pixel exactly once. On a
-1920×1080 desktop the native QEMU panel trims unused top and bottom margins
-to retain native resolution and all control labels. The displayed surface is
-1536×1040, with the top 80 and bottom 8 pixels cropped. The main encoder's
+screen, so the native skin copies every display pixel exactly once. The
+displayed surface is the complete 1536×1128 faceplate. Cocoa chooses an
+integer scale that fits the host display. The main encoder's
 push area is outlined; its left and right outer halves rotate it. The fifteen
 knobs have fixed diameter guides for their click halves, with no position
 indicators. QEMU adds the active model's label at the lower left at runtime.

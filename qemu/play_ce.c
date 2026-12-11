@@ -2196,11 +2196,11 @@ static void play_k66_input_event(DeviceState *dev, QemuConsole *src,
                                           INPUT_EVENT_ABS_MAX, 0,
                                           (move->axis == INPUT_AXIS_X ?
                                            PLAY_PANEL_W :
-                                           play_skin ? 1040 : PLAY_PANEL_H) - 1);
+                                           PLAY_PANEL_H) - 1);
         if (move->axis == INPUT_AXIS_X) {
             s->pointer_x = value;
         } else if (move->axis == INPUT_AXIS_Y) {
-            s->pointer_y = value + (play_skin ? 80 : 0);
+            s->pointer_y = value;
         }
         if (s->gesture_active) {
             int target = 1 + MAX(abs(s->pointer_x - s->gesture_x),
@@ -3853,11 +3853,11 @@ static void play_rt_input_event(DeviceState *dev, QemuConsole *src,
                                           INPUT_EVENT_ABS_MAX, 0,
                                           (move->axis == INPUT_AXIS_X ?
                                            PLAY_PANEL_W :
-                                           play_skin ? 1040 : PLAY_PANEL_H) - 1);
+                                           PLAY_PANEL_H) - 1);
         if (move->axis == INPUT_AXIS_X) {
             s->pointer_x = value;
         } else if (move->axis == INPUT_AXIS_Y) {
-            s->pointer_y = value + (play_skin ? 80 : 0);
+            s->pointer_y = value;
         }
         if (s->gesture_active) {
             int target = 1 + MAX(abs(s->pointer_x - s->gesture_x),

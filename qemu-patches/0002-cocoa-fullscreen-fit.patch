@@ -1,0 +1,114 @@
+diff --git a/ui/cocoa.m b/ui/cocoa.m
+index 9093d1e408..baa7206398 100644
+--- a/ui/cocoa.m
++++ b/ui/cocoa.m
+@@ -616,16 +616,43 @@ - (NSSize)fixAspectRatio:(NSSize)max
+ - (NSSize) screenSafeAreaSize
+ {
+     NSSize size = [[[self window] screen] frame].size;
++    NSSize visible = [[[self window] screen] visibleFrame].size;
+     NSEdgeInsets insets = [[[self window] screen] safeAreaInsets];
+-    size.width -= insets.left + insets.right;
+-    size.height -= insets.top + insets.bottom;
++    size.width = MIN(size.width - insets.left - insets.right, visible.width);
++    size.height = MIN(size.height - insets.top - insets.bottom, visible.height);
+     return size;
+ }
+ 
++- (NSSize) playSkinSizeForArea:(NSSize)area
++{
++    CGFloat backing = [[self window] backingScaleFactor];
++    NSInteger scale = (NSInteger)MIN(area.width * backing / screen.width,
++                                   area.height * backing / screen.height);
++    if (scale < 1) {
++        return [self fixAspectRatio:area];
++    }
++    return NSMakeSize(screen.width * scale / backing,
++                      screen.height * scale / backing);
++}
++
+ - (void) resizeWindow
+ {
+     [[self window] setContentAspectRatio:NSMakeSize(screen.width, screen.height)];
+ 
++    if (getenv("PLAY_SKIN_PATH")) {
++        BOOL fullscreen = ([[self window] styleMask] &
++                           NSWindowStyleMaskFullScreen) != 0;
++        NSSize area = fullscreen ? [self screenSafeAreaSize] :
++            [[[self window] screen] visibleFrame].size;
++        if (!fullscreen) {
++            area.width = MAX(1, area.width - 80);
++            area.height = MAX(1, area.height - 80);
++        }
++        [[self window] setContentSize:[self playSkinSizeForArea:area]];
++        [[self window] center];
++        return;
++    }
++
+     if (!([[self window] styleMask] & NSWindowStyleMaskResizable)) {
+         CGFloat width = screen.width / [[self window] backingScaleFactor];
+         CGFloat height = screen.height / [[self window] backingScaleFactor];
+@@ -1078,7 +1105,7 @@ - (bool) handleEventLocked:(NSEvent *)event
+ 
+ - (void) handleMouseEvent:(NSEvent *)event button:(InputButton)button down:(bool)down
+ {
+-    if (!isMouseGrabbed) {
++    if (!isMouseGrabbed && !(isAbsoluteEnabled && getenv("PLAY_SKIN_PATH"))) {
+         return;
+     }
+ 
+@@ -1091,7 +1118,7 @@ - (void) handleMouseEvent:(NSEvent *)event button:(InputButton)button down:(bool
+ 
+ - (void) handleMouseEvent:(NSEvent *)event
+ {
+-    if (!isMouseGrabbed) {
++    if (!isMouseGrabbed && !(isAbsoluteEnabled && getenv("PLAY_SKIN_PATH"))) {
+         return;
+     }
+ 
+@@ -1121,7 +1148,8 @@ - (void) mouseExited:(NSEvent *)event
+ 
+ - (void) mouseEntered:(NSEvent *)event
+ {
+-    if (isAbsoluteEnabled && !isMouseGrabbed) {
++    if (isAbsoluteEnabled && !isMouseGrabbed &&
++        !getenv("PLAY_SKIN_PATH")) {
+         [self grabMouse];
+     }
+ }
+@@ -1163,7 +1191,7 @@ - (void) otherMouseDragged:(NSEvent *)event
+ 
+ - (void) mouseUp:(NSEvent *)event
+ {
+-    if (!isMouseGrabbed) {
++    if (!isMouseGrabbed && !(isAbsoluteEnabled && getenv("PLAY_SKIN_PATH"))) {
+         [self grabMouse];
+     }
+ 
+@@ -1381,7 +1409,12 @@ - (void)windowDidChangeScreen:(NSNotification *)notification
+ 
+ - (void)windowDidEnterFullScreen:(NSNotification *)notification
+ {
+-    [cocoaView grabMouse];
++    /* The fullscreen window is resized by Cocoa after the guest surface is
++     * installed. Fit its contents to the screen's safe area at that point;
++     * otherwise a wide guest panel can extend below the visible desktop. */
++    [cocoaView resizeWindow];
++    /* PlayEmu handles absolute pointer events without grabbing the cursor,
++     * allowing access to the macOS menu bar. */
+ }
+ 
+ - (void)windowDidExitFullScreen:(NSNotification *)notification
+@@ -1413,6 +1446,12 @@ - (NSApplicationPresentationOptions) window:(NSWindow *)window
+                                      willUseFullScreenPresentationOptions:(NSApplicationPresentationOptions)proposedOptions;
+ 
+ {
++    if (getenv("PLAY_SKIN_PATH")) {
++        return (proposedOptions & ~(NSApplicationPresentationAutoHideDock |
++                                    NSApplicationPresentationHideMenuBar)) |
++               NSApplicationPresentationHideDock |
++               NSApplicationPresentationAutoHideMenuBar;
++    }
+     return (proposedOptions & ~(NSApplicationPresentationAutoHideDock | NSApplicationPresentationAutoHideMenuBar)) |
+            NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar;
+ }

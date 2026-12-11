@@ -15,8 +15,8 @@
 
 #define SKIN_W 1536
 #define SKIN_H 1128
-#define CROP_TOP 80
-#define VIEW_H 1040
+#define CROP_TOP 0
+#define VIEW_H SKIN_H
 #define EVE_W 320
 #define EVE_H 240
 #define SCREEN_X 183

@@ -179,13 +179,15 @@ To build an image manually:
 - The lower-left faceplate label identifies the emulated Play model.
 
 The faceplate uses measured geometry from the supplied line art, a
-logo-free redraw, and photo-derived colors. The native 1536×1040 view crops
-only unused margins from the 1536×1128 asset. The EVE display is exactly
+logo-free redraw, and photo-derived colors. The complete faceplate is
+1536×1128. The EVE display is exactly
 320×240 physical pixels within it. The panel lifts dark display colors so
 stock menu selections remain visible; set `PLAY_DISPLAY_GAMMA=1` for the raw
 EVE colors. Lit pads are brightened for visibility while unlit pads keep their
-faceplate color. On macOS, Cocoa fits the panel inside the available fullscreen
-area with pixel-sharp scaling so the menu bar remains reachable. See
+faceplate color. On macOS, Cocoa sizes the initial window and fullscreen panel
+to the largest integer pixel scale that fits the available area. The panel
+uses absolute pointer input without capturing the macOS cursor, so the menu
+bar remains reachable. See
 [skin measurements](skin/README.md).
 
 ## Audio and MIDI

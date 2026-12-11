@@ -55,12 +55,20 @@ def main() -> None:
                          machine, args.out_dir)
         for machine in ("play-k66", "play-rt", "play-plus")
     }
-    if len(set(frames.values())) != 1:
-        raise RuntimeError("stock startup LED frames differ across Play boards")
-    pixels = frames["play-k66"]
-    lit = sum(any(pixels[i:i + 3]) for i in range(0, len(pixels), 3))
-    print(f"Three stock LED frames match: {lit}/322 lit, "
-          f"SHA-256 {hashlib.sha256(pixels).hexdigest()}")
+    if frames["play-k66"] != frames["play-rt"]:
+        raise RuntimeError("K66 and RT startup LED frames differ")
+    plus = frames["play-plus"]
+    if plus == frames["play-rt"]:
+        raise RuntimeError("Play+ frame unexpectedly uses the K66/RT encoding")
+    if any(plus[i:i + 3] != plus[i + 3:i + 6]
+           for i in range(0, len(plus), 6)):
+        raise RuntimeError("Play+ physical slots were not paired for the skin")
+    for machine, pixels in frames.items():
+        lit = sum(any(pixels[i:i + 3]) for i in range(0, len(pixels), 3))
+        if lit == 0:
+            raise RuntimeError(f"{machine} produced an unlit startup frame")
+        print(f"{machine}: {lit}/322 skin LEDs lit, "
+              f"SHA-256 {hashlib.sha256(pixels).hexdigest()}")
 
 
 if __name__ == "__main__":

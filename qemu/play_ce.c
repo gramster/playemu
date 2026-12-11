@@ -1411,8 +1411,11 @@ static void play_k66_i2c_write(void *opaque, hwaddr offset,
     } else {
         bus->regs[offset] = value;
         if (offset == 2) {
-            if ((value & 0x20) && (!(old_c1 & 0x20) ||
-                                   ((value & 0x04) && !(old_c1 & 0x04)))) {
+            /* Kinetis C1.RSTA triggers a repeated START on each write and
+             * clears in hardware. Keeping it latched made the next SDK
+             * register read send its read address as TCA8418 register data. */
+            bus->regs[offset] &= ~0x04u;
+            if ((value & 0x20) && (!(old_c1 & 0x20) || (value & 0x04))) {
                 bus->expect_address = true;
             }
             if (!(value & 0x20) && !bus->key_read) {

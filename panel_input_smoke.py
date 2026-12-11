@@ -199,6 +199,16 @@ def check(qemu, firmware, card, machine, out_dir):
                         time.sleep(0.1)
                     else:
                         raise RuntimeError(f"{machine} did not read encoder {expected}")
+            ex, ey, ew, eh = ENCODER
+            for px, suffix in ((ex + ew // 4, "-1" if machine == "play-k66" else "-8"),
+                               (ex + 3 * ew // 4, "1" if machine == "play-k66" else "-4")):
+                x, y = scaled(px), scaled(ey + eh // 2)
+                expected = (f"play-k66.encoder: queued step {suffix}" if machine == "play-k66"
+                            else f"play-rt.enc1: rotated to {suffix}")
+                previous = trace.read_text(errors="replace").count(expected)
+                pointer(proc, x, y, True)
+                wait_trace(proc, trace, expected, previous)
+                pointer(proc, x, y, False)
             for knob, kx, ky in ((0, KNOB_X[0], KNOB_Y[0]),
                                  (14, KNOB_X[-1], KNOB_Y[-1])):
                 x, y = scaled(kx + KNOB_SIZE // 2), scaled(ky + KNOB_SIZE // 2)

@@ -108,12 +108,17 @@ def run(machine: str, archive: Path, args, fat):
     root = Path(__file__).resolve().parent
     card_dir, frame_dir = root / ".build/card", root / ".build/frames"
     frame_dir.mkdir(parents=True, exist_ok=True)
-    card = card_dir / f"{machine}-factory-smoke.img"
-    expected = prepare_card(machine, archive, card, fat)
-    prefix = frame_dir / f"{machine}-factory-smoke"
+    suffix = "repeat-smoke" if args.reuse_card else "factory-smoke"
+    card = card_dir / f"{machine}-{suffix}.img"
+    if args.reuse_card:
+        expected = workspace_counts(args.reuse_card, fat)
+        shutil.copyfile(args.reuse_card, card)
+    else:
+        expected = prepare_card(machine, archive, card, fat)
+    prefix = frame_dir / f"{machine}-{suffix}"
     latest = Path(f"{prefix}.latest.peve")
     latest.unlink(missing_ok=True)
-    recording = frame_dir / f"{machine}-factory-smoke.wav"
+    recording = frame_dir / f"{machine}-{suffix}.wav"
     recording.unlink(missing_ok=True)
     env = snapshot_env(frame_dir)
     env.update(PLAY_EVE_SNAPSHOT=str(prefix), PLAY_EVE_SNAPSHOT_LATEST="1")
@@ -136,27 +141,37 @@ def run(machine: str, archive: Path, args, fat):
                 time.sleep(.2)
             else:
                 raise RuntimeError(f"{machine}: main screen did not appear")
-            tap(proc, ENCODER)  # Menu / File
-            tap(proc, ENCODER)  # File submenu
-            wheel_up(proc)      # Open Project
-            tap(proc, ENCODER)  # Browser
-            wheel_up(proc)      # Demo Projects / Play+ Demo Projects
-            tap(proc, ENCODER)
-            wheel_up(proc)      # House / Play+ Beatz
-            tap(proc, ENCODER)
-            time.sleep(6)
-            tap(proc, SCREEN_BUTTONS[2])  # Open
-            deadline = time.monotonic() + args.load_timeout
-            while time.monotonic() < deadline and proc.poll() is None:
-                if workspace_counts(card, fat) == expected:
-                    break
-                time.sleep(2)
-            else:
-                raise RuntimeError(f"{machine}: project load incomplete: "
-                                   f"{workspace_counts(card, fat)} vs {expected}")
-            time.sleep(10)  # Let the stock project-open screen finish.
-            tap(proc, SCREEN_BUTTONS[1])  # Play
-            time.sleep(6)
+            if not args.reuse_card:
+                tap(proc, ENCODER)  # Menu / File
+                tap(proc, ENCODER)  # File submenu
+                wheel_up(proc)      # Open Project
+                tap(proc, ENCODER)  # Browser
+                wheel_up(proc)      # Demo Projects / Play+ Demo Projects
+                tap(proc, ENCODER)
+                wheel_up(proc)      # House / Play+ Beatz
+                tap(proc, ENCODER)
+                time.sleep(6)
+                tap(proc, SCREEN_BUTTONS[2])  # Open
+                deadline = time.monotonic() + args.load_timeout
+                while time.monotonic() < deadline and proc.poll() is None:
+                    if workspace_counts(card, fat) == expected:
+                        break
+                    time.sleep(2)
+                else:
+                    raise RuntimeError(f"{machine}: project load incomplete: "
+                                       f"{workspace_counts(card, fat)} vs {expected}")
+            time.sleep(10)  # Let boot or project-open screen finish.
+            for cycle in range(args.cycles):
+                tap(proc, SCREEN_BUTTONS[1])  # Play
+                time.sleep(3)
+                before_stop = recording.stat().st_size
+                tap(proc, SCREEN_BUTTONS[1])  # Stop
+                time.sleep(4)
+                after_stop = recording.stat().st_size
+                send(proc, {"execute": "query-status"})
+                if after_stop <= before_stop:
+                    raise RuntimeError(f"{machine}: audio stopped advancing "
+                                       f"after Stop on cycle {cycle + 1}")
         finally:
             proc.terminate()
             proc.wait(timeout=5)
@@ -165,8 +180,12 @@ def run(machine: str, archive: Path, args, fat):
         pcm.frombytes(wav.readframes(wav.getnframes()))
         if wav.getnchannels() != 2 or wav.getframerate() != 44100 or not any(pcm):
             raise RuntimeError(f"{machine}: project playback is silent or invalid")
+        tail = pcm[-44100 * 2:]
+        if after_stop <= before_stop or max(map(abs, tail), default=0) >= 100:
+            raise RuntimeError(f"{machine}: playback did not settle after Stop")
     print(f"{machine}: loaded {expected['patterns']} patterns and "
-          f"{expected['samples']} samples; played nonzero stereo audio")
+          f"{expected['samples']} samples; played nonzero stereo audio; "
+          f"WAV bytes after Stop {before_stop} -> {after_stop}")
 
 
 def main():
@@ -174,11 +193,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--play-zip", type=Path, required=True)
     parser.add_argument("--plus-zip", type=Path, required=True)
-    parser.add_argument("--freeplay", type=Path, default=root.parent.parent / "freeplay")
+    parser.add_argument("--freeplay", type=Path, default=root.parent / "freeplay")
     parser.add_argument("--qemu", type=Path, default=root / ".qemu-src/build/qemu-system-arm")
     parser.add_argument("--firmware-dir", type=Path, default=root / ".build/firmware")
     parser.add_argument("--machine", choices=(*PROJECTS, "all"), default="all")
     parser.add_argument("--load-timeout", type=int, default=360)
+    parser.add_argument("--reuse-card", type=Path,
+                        help="copy an already loaded card and exercise transport")
+    parser.add_argument("--cycles", type=int, default=1,
+                        help="number of Play/Stop cycles after loading")
     args = parser.parse_args()
     fat = fat_class(args.freeplay)
     for machine in PROJECTS if args.machine == "all" else (args.machine,):

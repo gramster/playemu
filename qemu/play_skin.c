@@ -6,6 +6,7 @@
 #include "qemu/osdep.h"
 #include "qapi/error.h"
 #include "ui/console.h"
+#include "ui/vgafont.h"
 #include "qemu/error-report.h"
 #include "qemu/units.h"
 #include "play_skin.h"
@@ -27,6 +28,7 @@ typedef struct PlayBitmap {
 
 typedef struct PlayEveContext {
     unsigned handle, primitive, frac, line_width;
+    int32_t matrix[6];
     int sx, sy, sw, sh;
     uint8_t clear[3], tint[3], opacity, blend_src, blend_dst;
 } PlayEveContext;
@@ -34,11 +36,13 @@ typedef struct PlayEveContext {
 struct PlaySkin {
     QemuConsole *con;
     uint8_t *background;
+    uint32_t *background_argb;
     uint8_t *ram_g;
     uint32_t dl[2048];
     unsigned dl_words;
     PlayBitmap handles[32];
     uint8_t screen[EVE_W * EVE_H * 3];
+    uint8_t display_lut[256];
     uint8_t leds[322 * 3];
     bool pad_active[160];
     bool button_active[12];
@@ -78,7 +82,23 @@ static void play_skin_bitmap(PlaySkin *s, const PlayEveContext *c,
                              int x, int y, unsigned cell)
 {
     const PlayBitmap *b = &s->handles[c->handle];
+    if (b->source == PLAY_ROM_FONT_SOURCE && c->handle >= 16u) {
+        unsigned width = play_rom_font_width(c->handle);
+        unsigned height = play_rom_font_height(c->handle);
+        for (unsigned by = 0; by < height; ++by) {
+            uint8_t bits = vgafont16[(cell & 127u) * 16u + by * 16u / height];
+            for (unsigned bx = 0; bx < width; ++bx) {
+                if (bits & (0x80u >> (bx * 8u / width))) {
+                    play_skin_plot(s, c, x + bx, y + by, 1.0);
+                }
+            }
+        }
+        return;
+    }
     uint64_t base = (uint64_t)b->source + (uint64_t)cell * b->stride * b->height;
+    bool transformed = c->matrix[0] != 256 || c->matrix[1] ||
+                       c->matrix[2] || c->matrix[3] ||
+                       c->matrix[4] != 256 || c->matrix[5];
     for (unsigned by = 0; by < b->height; by++) {
         int py = y + by;
         if ((unsigned)py >= EVE_H || py < c->sy || py >= c->sy + c->sh) {
@@ -89,8 +109,22 @@ static void play_skin_bitmap(PlaySkin *s, const PlayEveContext *c,
             if ((unsigned)px >= EVE_W || px < c->sx || px >= c->sx + c->sw) {
                 continue;
             }
-            unsigned bit = b->fmt == 3 ? bx : b->fmt == 2 ? bx / 2 : bx / 8;
-            uint64_t addr = base + (uint64_t)by * b->stride + bit;
+            int sx = bx, sy = by;
+            if (transformed) {
+                sx = (c->matrix[0] * (int)bx + c->matrix[1] * (int)by +
+                      c->matrix[2]) / 256;
+                sy = (c->matrix[3] * (int)bx + c->matrix[4] * (int)by +
+                      c->matrix[5]) / 256;
+            }
+            unsigned pixels_per_row = b->fmt == 3 ? b->stride :
+                                      b->fmt == 2 ? b->stride * 2 :
+                                      b->stride * 8;
+            if (sx < 0 || sy < 0 || (unsigned)sx >= pixels_per_row ||
+                (unsigned)sy >= b->height) {
+                continue;
+            }
+            unsigned bit = b->fmt == 3 ? sx : b->fmt == 2 ? sx / 2 : sx / 8;
+            uint64_t addr = base + (uint64_t)sy * b->stride + bit;
             if (addr >= 1 * MiB) {
                 continue;
             }
@@ -98,9 +132,9 @@ static void play_skin_bitmap(PlaySkin *s, const PlayEveContext *c,
             if (b->fmt == 3) {
                 alpha = s->ram_g[addr];
             } else if (b->fmt == 2) {
-                alpha = (bx & 1 ? s->ram_g[addr] & 15 : s->ram_g[addr] >> 4) * 17;
+                alpha = (sx & 1 ? s->ram_g[addr] & 15 : s->ram_g[addr] >> 4) * 17;
             } else if (b->fmt == 1) {
-                alpha = s->ram_g[addr] & (128 >> (bx & 7)) ? 255 : 0;
+                alpha = s->ram_g[addr] & (128 >> (sx & 7)) ? 255 : 0;
             } else {
                 continue;
             }
@@ -161,6 +195,7 @@ static void play_skin_render_eve(PlaySkin *s)
         .frac = 4, .line_width = 16, .sw = EVE_W, .sh = EVE_H,
         .tint = {255, 255, 255}, .opacity = 255,
         .blend_src = 2, .blend_dst = 4,
+        .matrix = {256, 0, 0, 0, 256, 0},
     };
     PlayEveContext stack[16];
     unsigned depth = 0;
@@ -217,6 +252,12 @@ static void play_skin_render_eve(PlaySkin *s)
         case 11: c.blend_src = (word >> 3) & 7; c.blend_dst = word & 7; break;
         case 14: c.line_width = word & 4095; break;
         case 16: c.opacity = word; break;
+        case 21: c.matrix[0] = (int32_t)(word << 15) >> 15; break;
+        case 22: c.matrix[1] = (int32_t)(word << 15) >> 15; break;
+        case 23: c.matrix[2] = (int32_t)(word << 8) >> 8; break;
+        case 24: c.matrix[3] = (int32_t)(word << 15) >> 15; break;
+        case 25: c.matrix[4] = (int32_t)(word << 15) >> 15; break;
+        case 26: c.matrix[5] = (int32_t)(word << 8) >> 8; break;
         case 27: c.sx = (word >> 11) & 2047; c.sy = word & 2047; break;
         case 28: c.sw = (word >> 12) & 4095; c.sh = word & 4095; break;
         case 31: c.primitive = word & 15; has_previous = false; break;
@@ -281,11 +322,8 @@ static void play_skin_update(void *opaque)
     uint8_t *base = surface_data(surface);
     int stride = surface_stride(surface) / 4;
     for (int y = 0; y < VIEW_H; y++) {
-        uint32_t *dst = (uint32_t *)base + y * stride;
-        const uint8_t *src = s->background + ((y + CROP_TOP) * SKIN_W) * 3;
-        for (int x = 0; x < SKIN_W; x++, src += 3) {
-            dst[x] = 0xff000000u | src[0] << 16 | src[1] << 8 | src[2];
-        }
+        memcpy((uint32_t *)base + y * stride,
+               s->background_argb + y * SKIN_W, SKIN_W * sizeof(uint32_t));
     }
     uint32_t *dst = (uint32_t *)base;
     for (int y = 0; y < EVE_H; y++) {
@@ -293,7 +331,8 @@ static void play_skin_update(void *opaque)
         for (int x = 0; x < EVE_W; x++) {
             const uint8_t *p = &s->screen[(y * EVE_W + x) * 3];
             dst[oy * stride + SCREEN_X + x] =
-                0xff000000u | p[0] << 16 | p[1] << 8 | p[2];
+                0xff000000u | s->display_lut[p[0]] << 16 |
+                s->display_lut[p[1]] << 8 | s->display_lut[p[2]];
         }
     }
     for (int pad = 0; pad < 160; pad++) {
@@ -367,6 +406,22 @@ PlaySkin *play_skin_new(DeviceState *owner, const char *path)
         return NULL;
     }
     PlaySkin *s = g_new0(PlaySkin, 1);
+    /* The stock UI uses #111111 for its selected-row fill. Preserve black
+     * and white while lifting dark EVE output enough to distinguish it on a
+     * desktop display. The raw values remain in RAM_G and EVE snapshots. */
+    double gamma = 0.55;
+    const char *gamma_text = getenv("PLAY_DISPLAY_GAMMA");
+    if (gamma_text && *gamma_text) {
+        char *end = NULL;
+        double requested = g_ascii_strtod(gamma_text, &end);
+        if (end && !*end && isfinite(requested) &&
+            requested >= 0.4 && requested <= 2.0) {
+            gamma = requested;
+        }
+    }
+    for (unsigned i = 0; i < 256; ++i) {
+        s->display_lut[i] = (uint8_t)lround(pow(i / 255.0, gamma) * 255.0);
+    }
     s->background = g_malloc(SKIN_W * SKIN_H * 3);
     s->ram_g = g_malloc0(1 * MiB);
     uLongf pixels = SKIN_W * SKIN_H * 3;
@@ -378,6 +433,17 @@ PlaySkin *play_skin_new(DeviceState *owner, const char *path)
         g_free(s);
         return NULL;
     }
+    s->background_argb = g_malloc(SKIN_W * VIEW_H * sizeof(uint32_t));
+    for (int y = 0; y < VIEW_H; y++) {
+        const uint8_t *src = s->background +
+                             ((y + CROP_TOP) * SKIN_W) * 3;
+        for (int x = 0; x < SKIN_W; x++, src += 3) {
+            s->background_argb[y * SKIN_W + x] =
+                0xff000000u | src[0] << 16 | src[1] << 8 | src[2];
+        }
+    }
+    g_free(s->background);
+    s->background = NULL;
     s->con = graphic_console_init(owner, 0, &play_skin_ops, s);
     qemu_console_resize(s->con, SKIN_W, VIEW_H);
     s->dirty = true;
@@ -394,6 +460,18 @@ void play_skin_eve_swap(PlaySkin *s, const uint8_t *mem, unsigned dl_bytes)
     }
     s->eve_dirty = s->dirty = true;
 }
+
+void play_skin_set_font(PlaySkin *s, unsigned handle, unsigned source,
+                        unsigned fmt, unsigned stride, unsigned width,
+                        unsigned height)
+{
+    if (!s || handle >= ARRAY_SIZE(s->handles)) return;
+    s->handles[handle] = (PlayBitmap){
+        .source = source, .fmt = fmt, .stride = stride,
+        .width = width, .height = height,
+    };
+}
+
 
 void play_skin_leds(PlaySkin *s, const uint8_t rgb[322 * 3])
 {

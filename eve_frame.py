@@ -52,6 +52,7 @@ def render(ram_g: bytes, dl: list[int],
     tint = (255, 255, 255)
     opacity = 255
     blend = (2, 4)  # SRC_ALPHA, ONE_MINUS_SRC_ALPHA
+    matrix = [256, 0, 0, 0, 256, 0]  # bitmap transform, signed 8.8
     context = []
 
     def plot(x: int, y: int, coverage: float = 1.0) -> None:
@@ -123,16 +124,21 @@ def render(ram_g: bytes, dl: list[int],
                 px = x + bx
                 if px < 0 or px >= WIDTH or px < sx or px >= sx + sw:
                     continue
-                addr = source + by * stride + (bx if fmt == 3 else bx // 2 if fmt == 2 else bx // 8)
+                u = math.trunc((matrix[0] * bx + matrix[1] * by + matrix[2]) / 256)
+                v = math.trunc((matrix[3] * bx + matrix[4] * by + matrix[5]) / 256)
+                row_width = stride * (1 if fmt == 3 else 2 if fmt == 2 else 8)
+                if u < 0 or v < 0 or u >= row_width or v >= height:
+                    continue
+                addr = source + v * stride + (u if fmt == 3 else u // 2 if fmt == 2 else u // 8)
                 if addr >= len(ram_g) or addr < 0:
                     continue
                 if fmt == 3:  # L8
                     alpha = ram_g[addr]
                 elif fmt == 2:  # L4
                     byte = ram_g[addr]
-                    alpha = ((byte >> 4) if bx % 2 == 0 else (byte & 15)) * 17
+                    alpha = ((byte >> 4) if u % 2 == 0 else (byte & 15)) * 17
                 elif fmt == 1:  # L1
-                    alpha = 255 if ram_g[addr] & (128 >> (bx & 7)) else 0
+                    alpha = 255 if ram_g[addr] & (128 >> (u & 7)) else 0
                 else:
                     continue
                 if alpha:
@@ -174,6 +180,13 @@ def render(ram_g: bytes, dl: list[int],
             blend = ((word >> 3) & 7, word & 7)
         elif op == 16:  # COLOR_A
             opacity = word & 255
+        elif op in (21, 22, 24, 25):  # BITMAP_TRANSFORM_A/B/D/E
+            value = word & 0x1ffff
+            matrix[{21: 0, 22: 1, 24: 3, 25: 4}[op]] = \
+                value - (0x20000 if value & 0x10000 else 0)
+        elif op in (23, 26):  # BITMAP_TRANSFORM_C/F
+            value = word & 0xffffff
+            matrix[2 if op == 23 else 5] = value - (0x1000000 if value & 0x800000 else 0)
         elif op == 31:  # BEGIN
             primitive = word & 15
             previous = None
@@ -196,10 +209,10 @@ def render(ram_g: bytes, dl: list[int],
             frac = word & 7
         elif op == 34:  # SAVE_CONTEXT
             context.append((handle, primitive, previous, frac, line_width,
-                            scissor, clear, tint, opacity, blend))
+                            scissor, clear, tint, opacity, blend, matrix.copy()))
         elif op == 35 and context:  # RESTORE_CONTEXT
             (handle, primitive, previous, frac, line_width,
-             scissor, clear, tint, opacity, blend) = context.pop()
+             scissor, clear, tint, opacity, blend, matrix) = context.pop()
     return bytes(pixels)
 
 

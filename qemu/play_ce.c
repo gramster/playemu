@@ -28,6 +28,7 @@
 #include "system/system.h"
 #include "ui/input.h"
 #include "play_skin.h"
+#include <math.h>
 
 /* Only one machine is instantiated per QEMU process. */
 static PlaySkin *play_skin;
@@ -264,6 +265,17 @@ typedef struct PlayAudioQueue {
     int64_t trace_last_us;
 } PlayAudioQueue;
 
+typedef struct PlayDWT {
+    MemoryRegion mr;
+    uint32_t ctrl;
+    uint32_t base_count;
+    uint32_t cycles_per_us;
+    int64_t base_ns;
+} PlayDWT;
+
+static void play_dwt_init(MachineState *machine, ARMv7MState *armv7m,
+                          PlayDWT *dwt, uint32_t cycles_per_us);
+
 typedef struct PlayK66Machine {
     MachineState parent;
     ARMv7MState armv7m;
@@ -275,6 +287,7 @@ typedef struct PlayK66Machine {
     MemoryRegion osc;
     MemoryRegion smc;
     MemoryRegion ftfe;
+    PlayDWT dwt;
     PlayK66I2CBus i2c[2];
     PlayK66ADC adc[2];
     MemoryRegion spi2;
@@ -455,10 +468,7 @@ typedef struct PlayRTMachine {
     unsigned usb1_midi_rx_count;
     PlayMidiUart midi;
     PlaySDController usdhc1;
-    MemoryRegion dwt;
-    uint32_t dwt_ctrl;
-    uint32_t dwt_base_count;
-    int64_t dwt_base_ns;
+    PlayDWT dwt;
     MemoryRegion gpt1;
     uint32_t gpt1_cr;
     uint32_t gpt1_pr;
@@ -933,6 +943,8 @@ static void play_eve_process_cmd(uint8_t *mem, uint16_t *read_pos,
     static uint32_t font_addr[32];
     static uint32_t font_first[32];
     static bool font_set[32];
+    /* FT81x coprocessor bitmap matrix, in pixel coordinates. */
+    static double matrix[6] = {1, 0, 0, 0, 1, 0};
 
     while (*read_pos != write_pos && limit--) {
         unsigned available = (write_pos - *read_pos) & 0xfff;
@@ -950,7 +962,12 @@ static void play_eve_process_cmd(uint8_t *mem, uint16_t *read_pos,
             break;
         case 0xffffff1e: /* CMD_APPEND */
         case 0xffffff1c: /* CMD_MEMZERO */
+        case 0xffffff27: /* CMD_TRANSLATE */
+        case 0xffffff28: /* CMD_SCALE */
             needed = 12;
+            break;
+        case 0xffffff29: /* CMD_ROTATE */
+            needed = 8;
             break;
         case 0xffffff0c: { /* CMD_TEXT has a padded NUL string. */
             needed = 0;
@@ -976,6 +993,39 @@ static void play_eve_process_cmd(uint8_t *mem, uint16_t *read_pos,
         *read_pos = (*read_pos + 4) & 0xfff;
         if (word == 0xffffff00) { /* CMD_DLSTART */
             *dl_offset = 0;
+        } else if (word == 0xffffff26) { /* CMD_LOADIDENTITY */
+            matrix[0] = matrix[4] = 1;
+            matrix[1] = matrix[2] = matrix[3] = matrix[5] = 0;
+        } else if (word == 0xffffff27) { /* CMD_TRANSLATE: 16.16 pixels */
+            double x = (int32_t)play_eve_cmd_word(mem, *read_pos) / 65536.0;
+            double y = (int32_t)play_eve_cmd_word(mem, (*read_pos + 4) & 0xfff) / 65536.0;
+            *read_pos = (*read_pos + 8) & 0xfff;
+            matrix[2] += matrix[0] * x + matrix[1] * y;
+            matrix[5] += matrix[3] * x + matrix[4] * y;
+        } else if (word == 0xffffff28) { /* CMD_SCALE: 16.16 factors */
+            double x = (int32_t)play_eve_cmd_word(mem, *read_pos) / 65536.0;
+            double y = (int32_t)play_eve_cmd_word(mem, (*read_pos + 4) & 0xfff) / 65536.0;
+            *read_pos = (*read_pos + 8) & 0xfff;
+            matrix[0] *= x; matrix[3] *= x;
+            matrix[1] *= y; matrix[4] *= y;
+        } else if (word == 0xffffff29) { /* CMD_ROTATE: 65536 units/rev */
+            double angle = (int32_t)play_eve_cmd_word(mem, *read_pos) *
+                           (2.0 * M_PI / 65536.0);
+            *read_pos = (*read_pos + 4) & 0xfff;
+            double co = cos(angle), si = sin(angle);
+            double a = matrix[0], b = matrix[1];
+            double d = matrix[3], e = matrix[4];
+            matrix[0] = a * co + b * si;
+            matrix[1] = b * co - a * si;
+            matrix[3] = d * co + e * si;
+            matrix[4] = e * co - d * si;
+        } else if (word == 0xffffff2a) { /* CMD_SETMATRIX */
+            static const unsigned op[6] = {21, 22, 23, 24, 25, 26};
+            for (unsigned i = 0; i < 6; i++) {
+                unsigned mask = (i == 2 || i == 5) ? 0xffffffu : 0x1ffffu;
+                play_eve_emit_dl(mem, dl_offset, (op[i] << 24) |
+                                 ((uint32_t)lround(matrix[i] * 256) & mask));
+            }
         } else if (word == 0xffffff01) { /* CMD_SWAP */
             (*swaps)++;
             play_skin_eve_swap(play_skin, mem, *dl_offset);
@@ -1029,6 +1079,21 @@ static void play_eve_process_cmd(uint8_t *mem, uint16_t *read_pos,
             font_addr[handle] = play_eve_cmd_word(mem, (*read_pos + 4) & 0xfff);
             font_first[handle] = play_eve_cmd_word(mem, (*read_pos + 8) & 0xfff);
             font_set[handle] = true;
+            uint32_t fa = font_addr[handle];
+            if (fa < 1 * MiB - 0x94) {
+                unsigned fmt = play_eve_ram_word(mem, fa + 0x80);
+                unsigned stride = play_eve_ram_word(mem, fa + 0x84);
+                unsigned width = play_eve_ram_word(mem, fa + 0x88);
+                unsigned height = play_eve_ram_word(mem, fa + 0x8c);
+                unsigned source = play_eve_ram_word(mem, fa + 0x90);
+                if (fmt <= 7 && stride <= 1023 && width <= 511 &&
+                    height <= 511 && source < 1 * MiB) {
+                    source = (source - font_first[handle] * stride * height) &
+                             0x3fffff;
+                    play_skin_set_font(play_skin, handle, source, fmt,
+                                       stride, width, height);
+                }
+            }
             *read_pos = (*read_pos + 12) & 0xfff;
         } else if (word == 0xffffff43) { /* CMD_SETBITMAP. */
             *read_pos = (*read_pos + 12) & 0xfff;
@@ -1078,6 +1143,9 @@ static void play_eve_process_cmd(uint8_t *mem, uint16_t *read_pos,
                 if (fmt <= 7 && stride <= 1023 && width <= 511 &&
                     height <= 511 && source < 1 * MiB) {
                     play_eve_emit_dl(mem, dl_offset, 0x05000000 | font);
+                    /* CMD_TEXT resolves firstchar while producing glyph
+                     * vertices. Keep its bitmap source at the glyph base;
+                     * direct VERTEX2II uses the persistent SETFONT2 handle. */
                     play_eve_emit_dl(mem, dl_offset, 0x01000000 | source);
                     play_eve_emit_dl(mem, dl_offset, 0x07000000 |
                                      (fmt << 19) | (stride << 9) | height);
@@ -1097,7 +1165,40 @@ static void play_eve_process_cmd(uint8_t *mem, uint16_t *read_pos,
                         x += mem[fa + *p];
                     }
                     play_eve_emit_dl(mem, dl_offset, 0x21000000);
+                    /* CMD_TEXT leaves the SETFONT2 handle available for
+                     * subsequent direct VERTEX2II glyphs (including the
+                     * stock firmware's rotated side labels). */
+                    unsigned adjusted = (source - font_first[font] *
+                                         stride * height) & 0x3fffff;
+                    play_eve_emit_dl(mem, dl_offset, 0x01000000 | adjusted);
                 }
+            } else if (font >= 16u && font <= 31u) {
+                /* The FT81x supplies these fonts from ROM. The panel draws
+                 * their glyphs from QEMU's built-in VGA font approximation;
+                 * the sentinel source keeps custom RAM_G handles distinct. */
+                int x = (int16_t)xy;
+                int y = (int16_t)(xy >> 16);
+                unsigned opts = font_options >> 16;
+                unsigned width = play_rom_font_width(font);
+                unsigned height = play_rom_font_height(font);
+                unsigned length = strlen(label);
+                if (opts & 2048) x -= length * width;
+                else if (opts & 512) x -= length * width / 2u;
+                if (opts & 1024) y -= height / 2u;
+                play_eve_emit_dl(mem, dl_offset, 0x05000000u | font);
+                play_eve_emit_dl(mem, dl_offset,
+                                 0x01000000u | PLAY_ROM_FONT_SOURCE);
+                play_eve_emit_dl(mem, dl_offset, 0x1f000001u);
+                for (const unsigned char *p = (void *)label; *p; ++p) {
+                    if (x >= 0 && x <= 511 && y >= 0 && y <= 511) {
+                        play_eve_emit_dl(mem, dl_offset, 0x80000000u |
+                                         ((uint32_t)x << 21) |
+                                         ((uint32_t)y << 12) |
+                                         (font << 7) | (*p & 127u));
+                    }
+                    x += width;
+                }
+                play_eve_emit_dl(mem, dl_offset, 0x21000000u);
             }
             *read_pos = (*read_pos + 8) & 0xfff;
             for (unsigned i = 0; i < 256 && *read_pos != write_pos; i++) {
@@ -2094,7 +2195,7 @@ static void play_k66_input_event(DeviceState *dev, QemuConsole *src,
             s->pointer_y = value + (play_skin ? 80 : 0);
         }
         if (s->gesture_active) {
-            int target = MAX(abs(s->pointer_x - s->gesture_x),
+            int target = 1 + MAX(abs(s->pointer_x - s->gesture_x),
                              abs(s->pointer_y - s->gesture_y)) / 18;
             int remaining = MIN(16, target - s->gesture_steps);
             while (remaining-- > 0) {
@@ -2143,19 +2244,17 @@ static void play_k66_input_event(DeviceState *dev, QemuConsole *src,
         if (btn->button != INPUT_BUTTON_LEFT) {
             return;
         }
-        if (btn->down && play_skin &&
+        if (btn->down &&
             play_panel_rotary_at(s->pointer_x, s->pointer_y,
                                  &s->gesture_knob, &s->gesture_direction)) {
             s->gesture_active = true;
             s->gesture_x = s->pointer_x;
             s->gesture_y = s->pointer_y;
-            s->gesture_steps = 0;
+            play_k66_rotate(s, s->gesture_knob, s->gesture_direction);
+            s->gesture_steps = 1;
             return;
         }
         if (!btn->down && s->gesture_active) {
-            if (!s->gesture_steps) {
-                play_k66_rotate(s, s->gesture_knob, s->gesture_direction);
-            }
             s->gesture_active = false;
             return;
         }
@@ -2225,6 +2324,17 @@ static uint64_t play_sd_read(void *opaque, hwaddr offset, unsigned size)
         }
     } else if (offset == 0x2c) {
         value = sd->guest_sysctl;
+    } else if (offset == 0x30 && sd->is_k66) {
+        uint64_t present = 0;
+
+        /* The K66 eSDHC reasserts BRR after each 16-word watermark.
+         * QEMU's generic SDHCI raises it only once per 512-byte block,
+         * although its data port remains ready for the remaining words. */
+        memory_region_dispatch_read(mr, 0x24, &present, MO_32 | MO_LE,
+                                    MEMTXATTRS_UNSPECIFIED);
+        if (present & 0x800u) {
+            value |= 0x20u;
+        }
     } else if (offset == 0x44) {
         value = sd->guest_wml;
     } else if (offset == 0x34 && !sd->is_k66) {
@@ -2629,6 +2739,7 @@ static void play_k66_init(MachineState *machine)
                                         &s->gpio_e, 1);
     play_sd_controller_init(machine, &s->sdhc, TYPE_FSL_ESDHC_LE,
                             0x400b1000, qdev_get_gpio_in(core, 81), true);
+    play_dwt_init(machine, &s->armv7m, &s->dwt, 180);
     memory_region_init_io(&s->mcg, OBJECT(machine), &play_k66_mcg_ops,
                           s, "play-k66.mcg", 8);
     memory_region_add_subregion_overlap(get_system_memory(), 0x40064000,
@@ -2895,43 +3006,52 @@ static const MemoryRegionOps play_rt_dcdc_ops = {
 };
 
 
-static uint64_t play_rt_dwt_read(void *opaque, hwaddr offset, unsigned size)
+static uint64_t play_dwt_read(void *opaque, hwaddr offset, unsigned size)
 {
-    PlayRTMachine *s = opaque;
+    PlayDWT *dwt = opaque;
 
     if (offset == 0) {
-        return s->dwt_ctrl;
+        return dwt->ctrl;
     }
-    if (!(s->dwt_ctrl & 1u)) {
-        return s->dwt_base_count;
+    if (!(dwt->ctrl & 1u)) {
+        return dwt->base_count;
     }
-    /* DWT_CYCCNT runs from the 600 MHz CPU clock, wrapping at 32 bits. */
-    int64_t elapsed = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->dwt_base_ns;
-    return s->dwt_base_count + (uint32_t)((uint64_t)(elapsed < 0 ? 0 : elapsed) *
-                                          600u / 1000u);
+    int64_t elapsed = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - dwt->base_ns;
+    return dwt->base_count + (uint32_t)((uint64_t)(elapsed < 0 ? 0 : elapsed) *
+                                        dwt->cycles_per_us / 1000u);
 }
 
-static void play_rt_dwt_write(void *opaque, hwaddr offset,
-                              uint64_t value, unsigned size)
+static void play_dwt_write(void *opaque, hwaddr offset,
+                           uint64_t value, unsigned size)
 {
-    PlayRTMachine *s = opaque;
+    PlayDWT *dwt = opaque;
     if (offset == 0) {
-        s->dwt_base_count = play_rt_dwt_read(s, 4, 4);
-        s->dwt_base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-        s->dwt_ctrl = value;
+        dwt->base_count = play_dwt_read(dwt, 4, 4);
+        dwt->base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        dwt->ctrl = value;
     } else if (offset == 4) {
-        s->dwt_base_count = value;
-        s->dwt_base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        dwt->base_count = value;
+        dwt->base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     }
 }
 
-static const MemoryRegionOps play_rt_dwt_ops = {
-    .read = play_rt_dwt_read,
-    .write = play_rt_dwt_write,
+static const MemoryRegionOps play_dwt_ops = {
+    .read = play_dwt_read,
+    .write = play_dwt_write,
     .endianness = DEVICE_NATIVE_ENDIAN,
     .valid.min_access_size = 4,
     .valid.max_access_size = 4,
 };
+
+static void play_dwt_init(MachineState *machine, ARMv7MState *armv7m,
+                          PlayDWT *dwt, uint32_t cycles_per_us)
+{
+    dwt->cycles_per_us = cycles_per_us;
+    memory_region_init_io(&dwt->mr, OBJECT(machine), &play_dwt_ops,
+                          dwt, "play.dwt", 8);
+    memory_region_add_subregion_overlap(&armv7m->container, 0xe0001000,
+                                        &dwt->mr, 2);
+}
 
 static uint32_t play_rt_gpt1_count(PlayRTMachine *s)
 {
@@ -3695,7 +3815,7 @@ static void play_rt_input_event(DeviceState *dev, QemuConsole *src,
             s->pointer_y = value + (play_skin ? 80 : 0);
         }
         if (s->gesture_active) {
-            int target = MAX(abs(s->pointer_x - s->gesture_x),
+            int target = 1 + MAX(abs(s->pointer_x - s->gesture_x),
                              abs(s->pointer_y - s->gesture_y)) / 18;
             int remaining = MIN(16, target - s->gesture_steps);
             while (remaining-- > 0) {
@@ -3744,19 +3864,17 @@ static void play_rt_input_event(DeviceState *dev, QemuConsole *src,
         if (btn->button != INPUT_BUTTON_LEFT) {
             return;
         }
-        if (btn->down && play_skin &&
+        if (btn->down &&
             play_panel_rotary_at(s->pointer_x, s->pointer_y,
                                  &s->gesture_knob, &s->gesture_direction)) {
             s->gesture_active = true;
             s->gesture_x = s->pointer_x;
             s->gesture_y = s->pointer_y;
-            s->gesture_steps = 0;
+            play_rt_rotate(s, s->gesture_knob, s->gesture_direction);
+            s->gesture_steps = 1;
             return;
         }
         if (!btn->down && s->gesture_active) {
-            if (!s->gesture_steps) {
-                play_rt_rotate(s, s->gesture_knob, s->gesture_direction);
-            }
             s->gesture_active = false;
             return;
         }
@@ -4189,10 +4307,7 @@ static void play_rt_common_init(MachineState *machine, hwaddr image_base)
     play_sd_controller_init(machine, &s->usdhc1, TYPE_IMX_USDHC,
                             0x402c0000,
                             qdev_get_gpio_in(DEVICE(&s->armv7m), 110), false);
-    memory_region_init_io(&s->dwt, OBJECT(machine), &play_rt_dwt_ops,
-                          s, "play-rt.dwt", 8);
-    memory_region_add_subregion_overlap(&s->armv7m.container, 0xe0001000,
-                                        &s->dwt, 2);
+    play_dwt_init(machine, &s->armv7m, &s->dwt, 600);
     memory_region_init_io(&s->gpt1, OBJECT(machine), &play_rt_gpt1_ops,
                           s, "play-rt.gpt1", 0x28);
     memory_region_add_subregion_overlap(get_system_memory(), 0x401ec000,

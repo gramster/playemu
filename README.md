@@ -179,7 +179,9 @@ To build an image manually:
 The faceplate uses measured geometry from the supplied line art, a
 logo-free redraw, and photo-derived colors. The native 1536×1040 view crops
 only unused margins from the 1536×1128 asset. The EVE display is exactly
-320×240 physical pixels within it. See [skin measurements](skin/README.md).
+320×240 physical pixels within it. The panel lifts dark display colors so
+stock menu selections remain visible; set `PLAY_DISPLAY_GAMMA=1` for the raw
+EVE colors. See [skin measurements](skin/README.md).
 
 ## Audio and MIDI
 

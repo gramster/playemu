@@ -29,11 +29,10 @@ and anti-aliasing make individual bounds uncertain by about 1–2 source pixels.
 The display's active area is set inside its measured outline at a 480×360
 source-equivalent rectangle. Scaling all geometry by 2/3 gives a 320×240 EVE
 screen, so the native skin copies every display pixel exactly once. On a
-1920×1080 desktop the panel trims unused top and bottom margins to retain
-native resolution and all control labels. Smaller desktops show a half-size
-preview; `panel.py --full-size` forces the complete native image. Headless
-`panel.py --preview` always writes
-the native 1536×1128 image.
+1920×1080 desktop the native QEMU panel trims unused top and bottom margins
+to retain native resolution and all control labels. The displayed surface is
+1536×1040, with the top 80 and bottom 8 pixels cropped. The main encoder's
+push area is outlined; its left and right outer halves rotate it.
 
 The photo supplied charcoal brushed metal, dark button and knob tones, pale
 pad caps, and the muted orange accent. Sampled median RGBs were approximately
@@ -47,9 +46,9 @@ controls were drawn deterministically. The original images were only read:
 - Line screenshot SHA-256: `9b1d4628f379872a6db7cc134146e58c86955a822affa1cfe72b35e1bd9792d1`
 - Photo SHA-256: `b8dd095ce7dd253de3c607be186df885950bda47fa06ad427eca925b2429a7b8`
 
-The runtime reads [faceplate.rgb.zlib](faceplate.rgb.zlib) using only Python's
-standard library. To regenerate it after editing layout or colors, run
-`/opt/homebrew/bin/python3 emulator/skin/build_art.py` from the repository
+The C runtime decompresses [faceplate.rgb.zlib](faceplate.rgb.zlib) with zlib.
+To regenerate it after editing layout or colors, run
+`python3 skin/build_art.py` from the repository
 root with OpenCV and NumPy installed. The script also writes an ignored static
-preview to `emulator/.build/panel/faceplate-static.png`. The live screen and
-pressed-pad accent are composited after loading the static faceplate.
+preview to `.build/panel/faceplate-static.png`. The live EVE screen,
+LED colors, and pressed-pad accent are composited by QEMU.

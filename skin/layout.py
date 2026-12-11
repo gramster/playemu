@@ -31,6 +31,10 @@ SCREEN_BUTTONS = ((284, 548, 133, 133), (444, 548, 132, 133),
                   (603, 548, 132, 133))
 RIGHT_BUTTONS = tuple((x, y, 133 if x == 1862 else 132, 133 if y == 548 else 132)
                       for y in (159, 354, 548) for x in (1862, 2071))
+BUTTONS = LEFT_BUTTONS + SCREEN_BUTTONS + RIGHT_BUTTONS + (ENCODER,)
+BUTTON_CHANNELS = (0, 3, 7, 8, 9, 1, 2, 4, 5, 11, 10, 6)
+CHANNEL_BUTTONS = tuple(BUTTONS[BUTTON_CHANNELS.index(channel)]
+                        for channel in range(12))
 
 
 def scaled(value: int) -> int:
@@ -49,4 +53,27 @@ def hit_pad(x: int, y: int) -> int | None:
             for col, px in enumerate(PAD_X):
                 if px <= sx < px + PAD_W:
                     return row * 20 + col
+    return None
+
+
+def hit_button(x: int, y: int) -> int | None:
+    sx, sy = x * 3 // 2, y * 3 // 2
+    for index, (bx, by, bw, bh) in enumerate(BUTTONS):
+        if bx <= sx < bx + bw and by <= sy < by + bh:
+            return BUTTON_CHANNELS[index]
+    return None
+
+
+def hit_rotary(x: int, y: int) -> tuple[str, int, int] | None:
+    """Return kind, index, direction: -1/1 for rotation, 0 for push."""
+    sx, sy = x * 3 // 2, y * 3 // 2
+    bx, by, bw, bh = ENCODER
+    if bx <= sx < bx + bw and by <= sy < by + bh:
+        offset = sx - (bx + bw // 2)
+        return "main", 0, 0 if abs(offset) < 15 else (-1 if offset < 0 else 1)
+    for row, ky in enumerate(KNOB_Y):
+        if ky <= sy < ky + KNOB_SIZE:
+            for col, kx in enumerate(KNOB_X):
+                if kx <= sx < kx + KNOB_SIZE:
+                    return "knob", row * 5 + col, -1 if sx < kx + KNOB_SIZE // 2 else 1
     return None

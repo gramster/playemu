@@ -27,6 +27,10 @@
 #include "system/blockdev.h"
 #include "system/system.h"
 #include "ui/input.h"
+#include "play_skin.h"
+
+/* Only one machine is instantiated per QEMU process. */
+static PlaySkin *play_skin;
 
 /* Moth's tested K66 pad map appears byte-for-byte in all three stock images.
  * Source: moth-sdk/libplay/src/hal_keypad_map.c (MIT), keymap_left/right.
@@ -80,6 +84,25 @@ static const struct {
 static const uint8_t play_button_mux_code[12] = {
     2, 3, 4, 5, 11, 6, 12, 7, 8, 9, 10, 13,
 };
+
+static int play_button_channel_for_code(unsigned code)
+{
+    for (unsigned i = 0; i < ARRAY_SIZE(play_button_mux_code); i++) {
+        if (play_button_mux_code[i] == code) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static bool play_button_active(uint8_t held_button, uint16_t latched_buttons,
+                               bool shift_down, int channel)
+{
+    return channel >= 0 &&
+           ((held_button == channel + 1) ||
+            (latched_buttons & (1u << channel)) ||
+            (shift_down && channel == 10));
+}
 /* Stock K66 compares PTA12's four-sample history against 0x9 and PTA13's
  * against 0x3/0xc. These are the two Gray-code directions from pulled-up 11. */
 static const uint8_t play_encoder_cw[5] = {3, 1, 0, 2, 3};
@@ -120,6 +143,27 @@ static int play_panel_button_at(int x, int y)
         }
     }
     return -1;
+}
+
+/* Main encoder center is a push; its outer halves and all knob halves turn. */
+static bool play_panel_rotary_at(int x, int y, int *knob, int *direction)
+{
+    int sx = x * 3 / 2, sy = y * 3 / 2;
+    if (sx >= 118 && sx < 234 && sy >= 557 && sy < 673) {
+        int offset = sx - 176;
+        if (abs(offset) < 15) {
+            return false;
+        }
+        *knob = -1;
+        *direction = offset < 0 ? -1 : 1;
+        return true;
+    }
+    *knob = play_panel_knob_at(x, y);
+    if (*knob < 0) {
+        return false;
+    }
+    *direction = sx < play_knob_x[*knob % 5] + 50 ? -1 : 1;
+    return true;
 }
 
 static bool play_panel_pad_at(int x, int y, unsigned *bus, uint8_t *code)
@@ -247,6 +291,11 @@ typedef struct PlayK66Machine {
     uint8_t held_code;
     uint8_t held_button; /* mux channel plus one; zero means released. */
     unsigned held_bus;
+    bool latched_pad[2][128];
+    uint16_t latched_buttons;
+    bool shift_down;
+    bool gesture_active;
+    int gesture_x, gesture_y, gesture_steps, gesture_knob, gesture_direction;
     PlaySDController sdhc;
     PlayMidiUart midi;
     MemoryRegion usb0;
@@ -438,6 +487,11 @@ typedef struct PlayRTMachine {
     uint8_t held_code;
     uint8_t held_button;
     unsigned held_bus;
+    bool latched_pad[2][128];
+    uint16_t latched_buttons;
+    bool shift_down;
+    bool gesture_active;
+    int gesture_x, gesture_y, gesture_steps, gesture_knob, gesture_direction;
     unsigned button_sample_logs;
     uint8_t knob_phase[15];
     int last_knob;
@@ -694,7 +748,7 @@ static void play_led_snapshot(hwaddr source)
     g_autofree char *temporary = NULL;
     FILE *file;
 
-    if (!prefix || !*prefix) {
+    if ((!prefix || !*prefix) && !play_skin) {
         return;
     }
     cpu_physical_memory_read(source, wire, sizeof(wire));
@@ -717,6 +771,10 @@ static void play_led_snapshot(hwaddr source)
         rgb[led * 3] = gbr[2];
         rgb[led * 3 + 1] = gbr[0];
         rgb[led * 3 + 2] = gbr[1];
+    }
+    play_skin_leds(play_skin, rgb);
+    if (!prefix || !*prefix) {
+        return;
     }
     path = g_strdup_printf("%s.latest.pled", prefix);
     temporary = g_strdup_printf("%s.tmp", path);
@@ -869,6 +927,7 @@ static void play_eve_process_cmd(uint8_t *mem, uint16_t *read_pos,
             *dl_offset = 0;
         } else if (word == 0xffffff01) { /* CMD_SWAP */
             (*swaps)++;
+            play_skin_eve_swap(play_skin, mem, *dl_offset);
             play_eve_snapshot(mem, *dl_offset, *swaps);
             qemu_log_mask(LOG_UNIMP,
                           "%s: display swap %u (CMD_SWAP, DL bytes %u)\n",
@@ -1480,6 +1539,7 @@ static uint8_t play_k66_eve_transfer(PlayK66Machine *s, uint8_t byte)
             if (addr == 0x302054 && byte) {
                 s->eve_swaps++;
                 s->eve_mem[addr] = 0;
+                play_skin_eve_swap(play_skin, s->eve_mem, 8 * KiB);
                 qemu_log_mask(LOG_UNIMP,
                               "play-k66.eve: display swap %u\n",
                               s->eve_swaps);
@@ -1596,15 +1656,15 @@ static uint64_t play_k66_gpio_a_read(void *opaque, hwaddr offset,
                           s->encoder_pin_bits,
                           current_cpu ? ARM_CPU(current_cpu)->env.regs[14] : 0);
         }
-        if (!s->held_button ||
-            ((s->gpio_a_pdor >> 25) & 15) !=
-            play_button_mux_code[s->held_button - 1]) {
+        unsigned code = (s->gpio_a_pdor >> 25) & 15;
+        int channel = play_button_channel_for_code(code);
+        if (!play_button_active(s->held_button, s->latched_buttons,
+                                s->shift_down, channel)) {
             value |= 1u << 29;
         } else if (s->button_sample_logs++ < 8) {
             qemu_log_mask(LOG_UNIMP,
-                          "play-k66.gpio-a: active button channel %u, mux code %u\n",
-                          s->held_button - 1,
-                          play_button_mux_code[s->held_button - 1]);
+                          "play-k66.gpio-a: active button channel %d, mux code %u\n",
+                          channel, code);
         }
     } else if (reg == 0x14) {
         value = s->gpio_a_pddr;
@@ -1864,12 +1924,33 @@ static void play_k66_key_event(PlayK66Machine *s, unsigned bus_index,
     if (bus->key_count == 10) {
         return;
     }
+    if ((event & 0x7f) >= 1 && (event & 0x7f) <= 80) {
+        play_skin_pad(play_skin, play_pad_ids[bus_index][(event & 0x7f) - 1],
+                      !!(event & 0x80));
+    }
     bus->key_events[(bus->key_head + bus->key_count) % 10] = event;
     bus->key_count++;
     bus->key_regs[2] |= 1;
     s->port_e_regs[0xa0 + pin / 8] |= 1u << (pin % 8);
     s->gpio_e_regs[0x10 + pin / 8] &= ~(1u << (pin % 8));
     qemu_irq_pulse(qdev_get_gpio_in(DEVICE(&s->armv7m), 63));
+}
+
+static void play_k66_rotate(PlayK66Machine *s, int knob, int direction)
+{
+    if (knob < 0) {
+        s->encoder_steps += direction;
+        qemu_log_mask(LOG_UNIMP, "play-k66.encoder: queued step %d\n",
+                      direction);
+        if (!timer_pending(s->encoder_timer)) {
+            play_k66_encoder_tick(s);
+        }
+    } else {
+        s->knob_phase[knob] = (s->knob_phase[knob] +
+                               (direction > 0 ? 1 : 3)) & 3;
+        s->last_knob = knob;
+        s->knob_sample_logs = 0;
+    }
 }
 
 static void play_k66_input_event(DeviceState *dev, QemuConsole *src,
@@ -1882,6 +1963,34 @@ static void play_k66_input_event(DeviceState *dev, QemuConsole *src,
         int qcode = qemu_input_key_value_to_qcode(key->key);
         unsigned code;
 
+        if (qcode == Q_KEY_CODE_SHIFT || qcode == Q_KEY_CODE_SHIFT_R) {
+            s->shift_down = key->down;
+            s->button_sample_logs = 0;
+            play_skin_button(play_skin, 10,
+                             play_button_active(s->held_button,
+                                 s->latched_buttons, s->shift_down, 10));
+            return;
+        }
+        if (qcode == Q_KEY_CODE_ESC && key->down) {
+            for (unsigned bus = 0; bus < 2; bus++) {
+                for (unsigned code = 1; code < 128; code++) {
+                    if (s->latched_pad[bus][code]) {
+                        s->latched_pad[bus][code] = false;
+                        if (s->held_code != code || s->held_bus != bus) {
+                            play_k66_key_event(s, bus, code);
+                        }
+                    }
+                }
+            }
+            s->latched_buttons = 0;
+            s->button_sample_logs = 0;
+            for (unsigned channel = 0; channel < 12; channel++) {
+                play_skin_button(play_skin, channel,
+                    play_button_active(s->held_button, 0, s->shift_down,
+                                       channel));
+            }
+            return;
+        }
         if (qcode >= Q_KEY_CODE_1 && qcode <= Q_KEY_CODE_9) {
             code = qcode - Q_KEY_CODE_1 + 1;
         } else if (qcode == Q_KEY_CODE_0) {
@@ -1895,11 +2004,21 @@ static void play_k66_input_event(DeviceState *dev, QemuConsole *src,
         int value = qemu_input_scale_axis(move->value, INPUT_EVENT_ABS_MIN,
                                           INPUT_EVENT_ABS_MAX, 0,
                                           (move->axis == INPUT_AXIS_X ?
-                                           PLAY_PANEL_W : PLAY_PANEL_H) - 1);
+                                           PLAY_PANEL_W :
+                                           play_skin ? 1040 : PLAY_PANEL_H) - 1);
         if (move->axis == INPUT_AXIS_X) {
             s->pointer_x = value;
         } else if (move->axis == INPUT_AXIS_Y) {
-            s->pointer_y = value;
+            s->pointer_y = value + (play_skin ? 80 : 0);
+        }
+        if (s->gesture_active) {
+            int target = MAX(abs(s->pointer_x - s->gesture_x),
+                             abs(s->pointer_y - s->gesture_y)) / 18;
+            int remaining = MIN(16, target - s->gesture_steps);
+            while (remaining-- > 0) {
+                play_k66_rotate(s, s->gesture_knob, s->gesture_direction);
+                s->gesture_steps++;
+            }
         }
     } else if (event->type == INPUT_EVENT_KIND_BTN) {
         InputBtnEvent *btn = event->u.btn.data;
@@ -1908,19 +2027,33 @@ static void play_k66_input_event(DeviceState *dev, QemuConsole *src,
 
         if (btn->down && (btn->button == INPUT_BUTTON_WHEEL_UP ||
                           btn->button == INPUT_BUTTON_WHEEL_DOWN)) {
-            if (play_panel_button_at(s->pointer_x, s->pointer_y) == 6) {
-                s->encoder_steps += btn->button == INPUT_BUTTON_WHEEL_UP ? 1 : -1;
-                if (!timer_pending(s->encoder_timer)) {
-                    play_k66_encoder_tick(s);
+            int knob = play_panel_button_at(s->pointer_x, s->pointer_y) == 6 ?
+                       -1 : play_panel_knob_at(s->pointer_x, s->pointer_y);
+            if (knob >= 0 || play_panel_button_at(s->pointer_x, s->pointer_y) == 6) {
+                play_k66_rotate(s, knob,
+                    btn->button == INPUT_BUTTON_WHEEL_UP ? 1 : -1);
+            }
+            return;
+        }
+        if (btn->button == INPUT_BUTTON_RIGHT) {
+            if (!btn->down) {
+                return;
+            }
+            if (play_panel_pad_at(s->pointer_x, s->pointer_y, &bus, &code)) {
+                bool held_left = s->held_code == code && s->held_bus == bus;
+                s->latched_pad[bus][code] = !s->latched_pad[bus][code];
+                if (!held_left) {
+                    play_k66_key_event(s, bus, code |
+                                       (s->latched_pad[bus][code] ? 0x80 : 0));
                 }
             } else {
-                int knob = play_panel_knob_at(s->pointer_x, s->pointer_y);
-                if (knob >= 0) {
-                    s->knob_phase[knob] =
-                        (s->knob_phase[knob] +
-                         (btn->button == INPUT_BUTTON_WHEEL_UP ? 1 : 3)) & 3;
-                    s->last_knob = knob;
-                    s->knob_sample_logs = 0;
+                int channel = play_panel_button_at(s->pointer_x, s->pointer_y);
+                if (channel >= 0) {
+                    s->latched_buttons ^= 1u << channel;
+                    s->button_sample_logs = 0;
+                    play_skin_button(play_skin, channel,
+                        play_button_active(s->held_button, s->latched_buttons,
+                                           s->shift_down, channel));
                 }
             }
             return;
@@ -1928,14 +2061,39 @@ static void play_k66_input_event(DeviceState *dev, QemuConsole *src,
         if (btn->button != INPUT_BUTTON_LEFT) {
             return;
         }
+        if (btn->down && play_skin &&
+            play_panel_rotary_at(s->pointer_x, s->pointer_y,
+                                 &s->gesture_knob, &s->gesture_direction)) {
+            s->gesture_active = true;
+            s->gesture_x = s->pointer_x;
+            s->gesture_y = s->pointer_y;
+            s->gesture_steps = 0;
+            return;
+        }
+        if (!btn->down && s->gesture_active) {
+            if (!s->gesture_steps) {
+                play_k66_rotate(s, s->gesture_knob, s->gesture_direction);
+            }
+            s->gesture_active = false;
+            return;
+        }
         if (s->held_code) {
-            play_k66_key_event(s, s->held_bus, s->held_code);
+            if (!s->latched_pad[s->held_bus][s->held_code]) {
+                play_k66_key_event(s, s->held_bus, s->held_code);
+            }
             s->held_code = 0;
         }
-        s->held_button = 0;
+        if (s->held_button) {
+            unsigned channel = s->held_button - 1;
+            s->held_button = 0;
+            play_skin_button(play_skin, channel,
+                play_button_active(0, s->latched_buttons, s->shift_down, channel));
+        }
         if (btn->down && play_panel_pad_at(s->pointer_x, s->pointer_y,
                                            &bus, &code)) {
-            play_k66_key_event(s, bus, code | 0x80);
+            if (!s->latched_pad[bus][code]) {
+                play_k66_key_event(s, bus, code | 0x80);
+            }
             s->held_bus = bus;
             s->held_code = code;
         } else if (btn->down) {
@@ -1943,6 +2101,7 @@ static void play_k66_input_event(DeviceState *dev, QemuConsole *src,
             if (channel >= 0) {
                 s->held_button = channel + 1;
                 s->button_sample_logs = 0;
+                play_skin_button(play_skin, channel, true);
             }
         }
     }
@@ -2427,6 +2586,9 @@ static void play_k66_init(MachineState *machine)
     armv7m_load_kernel(s->armv7m.cpu, machine->kernel_filename, 0, 2 * MiB);
     s->input_handler = qemu_input_handler_register(core, &play_k66_input_handler);
     qemu_input_handler_activate(s->input_handler);
+    if (getenv("PLAY_SKIN_PATH")) {
+        play_skin = play_skin_new(core, getenv("PLAY_SKIN_PATH"));
+    }
 }
 
 static uint64_t play_rt_osc_read(void *opaque, hwaddr offset, unsigned size)
@@ -2844,6 +3006,7 @@ static void play_rt_eve_write(PlayRTLPSPI *spi, uint32_t addr, uint8_t byte)
     if (addr == 0x302054 && byte) { /* REG_DLSWAP */
         spi->swaps++;
         spi->eve_mem[addr] = 0; /* Hardware completes the swap. */
+        play_skin_eve_swap(play_skin, spi->eve_mem, 8 * KiB);
         qemu_log_mask(LOG_UNIMP, "play-rt.eve: display swap %u\n", spi->swaps);
         if (spi->swaps <= 2) {
             qemu_log_mask(LOG_UNIMP,
@@ -3120,13 +3283,14 @@ static uint64_t play_rt_gpio1_read(void *opaque, hwaddr offset, unsigned size)
                         (((s->gpio2_regs[0] >> 16) & 1) << 2) |
                         (((s->gpio2_regs[0] >> 17) & 1) << 3);
         value |= 1u << 14;
-        if (s->held_button && code ==
-            play_button_mux_code[s->held_button - 1]) {
+        int channel = play_button_channel_for_code(code);
+        if (play_button_active(s->held_button, s->latched_buttons,
+                               s->shift_down, channel)) {
             value &= ~(1u << 14);
             if (s->button_sample_logs++ < 8) {
                 qemu_log_mask(LOG_UNIMP,
-                              "play-rt.gpio1: active button channel %u, mux code %u\n",
-                              s->held_button - 1, code);
+                              "play-rt.gpio1: active button channel %d, mux code %u\n",
+                              channel, code);
             }
         }
     }
@@ -3233,11 +3397,29 @@ static void play_rt_key_event(PlayRTMachine *s, unsigned bus_index,
     if (bus->key_count == 10) {
         return;
     }
+    if ((event & 0x7f) >= 1 && (event & 0x7f) <= 80) {
+        play_skin_pad(play_skin, play_pad_ids[bus_index][(event & 0x7f) - 1],
+                      !!(event & 0x80));
+    }
     bus->key_events[(bus->key_head + bus->key_count) % 10] = event;
     bus->key_count++;
     bus->key_regs[2] |= 1; /* INT_STAT: key event. */
     s->gpio2_regs[6] |= 1u << (30 + bus_index);
     qemu_irq_pulse(qdev_get_gpio_in(DEVICE(&s->armv7m), 83));
+}
+
+static void play_rt_rotate(PlayRTMachine *s, int knob, int direction)
+{
+    if (knob < 0) {
+        s->enc1_position += direction > 0 ? 4u : -4u;
+        qemu_log_mask(LOG_UNIMP, "play-rt.enc1: rotated to %d\n",
+                      (int32_t)s->enc1_position);
+    } else {
+        s->knob_phase[knob] = (s->knob_phase[knob] +
+                               (direction > 0 ? 1 : 3)) & 3;
+        s->last_knob = knob;
+        s->knob_sample_logs = 0;
+    }
 }
 
 static void play_rt_input_event(DeviceState *dev, QemuConsole *src,
@@ -3250,6 +3432,34 @@ static void play_rt_input_event(DeviceState *dev, QemuConsole *src,
         int qcode = qemu_input_key_value_to_qcode(key->key);
         unsigned code;
 
+        if (qcode == Q_KEY_CODE_SHIFT || qcode == Q_KEY_CODE_SHIFT_R) {
+            s->shift_down = key->down;
+            s->button_sample_logs = 0;
+            play_skin_button(play_skin, 10,
+                             play_button_active(s->held_button,
+                                 s->latched_buttons, s->shift_down, 10));
+            return;
+        }
+        if (qcode == Q_KEY_CODE_ESC && key->down) {
+            for (unsigned bus = 0; bus < 2; bus++) {
+                for (unsigned code = 1; code < 128; code++) {
+                    if (s->latched_pad[bus][code]) {
+                        s->latched_pad[bus][code] = false;
+                        if (s->held_code != code || s->held_bus != bus) {
+                            play_rt_key_event(s, bus, code);
+                        }
+                    }
+                }
+            }
+            s->latched_buttons = 0;
+            s->button_sample_logs = 0;
+            for (unsigned channel = 0; channel < 12; channel++) {
+                play_skin_button(play_skin, channel,
+                    play_button_active(s->held_button, 0, s->shift_down,
+                                       channel));
+            }
+            return;
+        }
         if (qcode >= Q_KEY_CODE_1 && qcode <= Q_KEY_CODE_9) {
             code = qcode - Q_KEY_CODE_1 + 1;
         } else if (qcode == Q_KEY_CODE_0) {
@@ -3263,11 +3473,21 @@ static void play_rt_input_event(DeviceState *dev, QemuConsole *src,
         int value = qemu_input_scale_axis(move->value, INPUT_EVENT_ABS_MIN,
                                           INPUT_EVENT_ABS_MAX, 0,
                                           (move->axis == INPUT_AXIS_X ?
-                                           PLAY_PANEL_W : PLAY_PANEL_H) - 1);
+                                           PLAY_PANEL_W :
+                                           play_skin ? 1040 : PLAY_PANEL_H) - 1);
         if (move->axis == INPUT_AXIS_X) {
             s->pointer_x = value;
         } else if (move->axis == INPUT_AXIS_Y) {
-            s->pointer_y = value;
+            s->pointer_y = value + (play_skin ? 80 : 0);
+        }
+        if (s->gesture_active) {
+            int target = MAX(abs(s->pointer_x - s->gesture_x),
+                             abs(s->pointer_y - s->gesture_y)) / 18;
+            int remaining = MIN(16, target - s->gesture_steps);
+            while (remaining-- > 0) {
+                play_rt_rotate(s, s->gesture_knob, s->gesture_direction);
+                s->gesture_steps++;
+            }
         }
     } else if (event->type == INPUT_EVENT_KIND_BTN) {
         InputBtnEvent *btn = event->u.btn.data;
@@ -3276,17 +3496,33 @@ static void play_rt_input_event(DeviceState *dev, QemuConsole *src,
 
         if (btn->down && (btn->button == INPUT_BUTTON_WHEEL_UP ||
                           btn->button == INPUT_BUTTON_WHEEL_DOWN)) {
-            if (play_panel_button_at(s->pointer_x, s->pointer_y) == 6) {
-                s->enc1_position += btn->button == INPUT_BUTTON_WHEEL_UP ?
-                                    4u : -4u;
+            int knob = play_panel_button_at(s->pointer_x, s->pointer_y) == 6 ?
+                       -1 : play_panel_knob_at(s->pointer_x, s->pointer_y);
+            if (knob >= 0 || play_panel_button_at(s->pointer_x, s->pointer_y) == 6) {
+                play_rt_rotate(s, knob,
+                    btn->button == INPUT_BUTTON_WHEEL_UP ? 1 : -1);
+            }
+            return;
+        }
+        if (btn->button == INPUT_BUTTON_RIGHT) {
+            if (!btn->down) {
+                return;
+            }
+            if (play_panel_pad_at(s->pointer_x, s->pointer_y, &bus, &code)) {
+                bool held_left = s->held_code == code && s->held_bus == bus;
+                s->latched_pad[bus][code] = !s->latched_pad[bus][code];
+                if (!held_left) {
+                    play_rt_key_event(s, bus, code |
+                                      (s->latched_pad[bus][code] ? 0x80 : 0));
+                }
             } else {
-                int knob = play_panel_knob_at(s->pointer_x, s->pointer_y);
-                if (knob >= 0) {
-                    s->knob_phase[knob] =
-                        (s->knob_phase[knob] +
-                         (btn->button == INPUT_BUTTON_WHEEL_UP ? 1 : 3)) & 3;
-                    s->last_knob = knob;
-                    s->knob_sample_logs = 0;
+                int channel = play_panel_button_at(s->pointer_x, s->pointer_y);
+                if (channel >= 0) {
+                    s->latched_buttons ^= 1u << channel;
+                    s->button_sample_logs = 0;
+                    play_skin_button(play_skin, channel,
+                        play_button_active(s->held_button, s->latched_buttons,
+                                           s->shift_down, channel));
                 }
             }
             return;
@@ -3294,14 +3530,39 @@ static void play_rt_input_event(DeviceState *dev, QemuConsole *src,
         if (btn->button != INPUT_BUTTON_LEFT) {
             return;
         }
+        if (btn->down && play_skin &&
+            play_panel_rotary_at(s->pointer_x, s->pointer_y,
+                                 &s->gesture_knob, &s->gesture_direction)) {
+            s->gesture_active = true;
+            s->gesture_x = s->pointer_x;
+            s->gesture_y = s->pointer_y;
+            s->gesture_steps = 0;
+            return;
+        }
+        if (!btn->down && s->gesture_active) {
+            if (!s->gesture_steps) {
+                play_rt_rotate(s, s->gesture_knob, s->gesture_direction);
+            }
+            s->gesture_active = false;
+            return;
+        }
         if (s->held_code) {
-            play_rt_key_event(s, s->held_bus, s->held_code);
+            if (!s->latched_pad[s->held_bus][s->held_code]) {
+                play_rt_key_event(s, s->held_bus, s->held_code);
+            }
             s->held_code = 0;
         }
-        s->held_button = 0;
+        if (s->held_button) {
+            unsigned channel = s->held_button - 1;
+            s->held_button = 0;
+            play_skin_button(play_skin, channel,
+                play_button_active(0, s->latched_buttons, s->shift_down, channel));
+        }
         if (btn->down && play_panel_pad_at(s->pointer_x, s->pointer_y,
                                            &bus, &code)) {
-            play_rt_key_event(s, bus, code | 0x80);
+            if (!s->latched_pad[bus][code]) {
+                play_rt_key_event(s, bus, code | 0x80);
+            }
             s->held_bus = bus;
             s->held_code = code;
         } else if (btn->down) {
@@ -3309,6 +3570,7 @@ static void play_rt_input_event(DeviceState *dev, QemuConsole *src,
             if (channel >= 0) {
                 s->held_button = channel + 1;
                 s->button_sample_logs = 0;
+                play_skin_button(play_skin, channel, true);
             }
         }
     }
@@ -3761,6 +4023,9 @@ static void play_rt_common_init(MachineState *machine, hwaddr image_base)
                        image_base, 2 * MiB);
     s->input_handler = qemu_input_handler_register(core, &play_rt_input_handler);
     qemu_input_handler_activate(s->input_handler);
+    if (getenv("PLAY_SKIN_PATH")) {
+        play_skin = play_skin_new(core, getenv("PLAY_SKIN_PATH"));
+    }
 }
 
 static void play_rt_init(MachineState *machine)

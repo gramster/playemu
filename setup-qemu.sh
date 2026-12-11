@@ -2,10 +2,9 @@
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
-repo="$(cd "$here/.." && pwd)"
 dest="$here/.qemu-src"
 pin=6e9a825c1d4e7b62d072e99a89ecd1a74c7f0d55
-seed="${QEMU_SEED:-$repo/../delugemu/qemu}"
+seed="${QEMU_SEED:-$here/../delugemu/qemu}"
 
 if [[ ! -d "$dest/.git" ]]; then
     if [[ -e "$seed/.git" ]]; then
@@ -27,6 +26,15 @@ fi
 [[ "$(realpath "$model")" == "$here/qemu/play_ce.c" ]] || {
     echo 'QEMU model link points elsewhere' >&2; exit 1;
 }
+for file in play_skin.c play_skin.h; do
+    link="$dest/hw/arm/$file"
+    if [[ ! -e "$link" ]]; then
+        ln -s "../../../qemu/$file" "$link"
+    fi
+    [[ "$(realpath "$link")" == "$here/qemu/$file" ]] || {
+        echo "QEMU skin link points elsewhere: $link" >&2; exit 1;
+    }
+done
 
 # CoreAudio on multichannel interfaces can keep its native channel layout and
 # sample rate despite QEMU's requested stereo/44.1 kHz format. Reuse the
@@ -43,9 +51,13 @@ fi
 
 meson="$dest/hw/arm/meson.build"
 kconfig="$dest/hw/arm/Kconfig"
-rg -q "CONFIG_PLAY_CE.*play_ce.c" "$meson" ||
-    printf "\narm_ss.add(when: 'CONFIG_PLAY_CE', if_true: files('play_ce.c'))\n" >> "$meson"
-rg -q '^config PLAY_CE$' "$kconfig" || cat >> "$kconfig" <<'EOF'
+if grep -q "if_true: files\('play_ce.c'\)" "$meson"; then
+    sed -i.bak "/if_true: files('play_ce.c')/d" "$meson"
+    rm -f "$meson.bak"
+fi
+grep -q "CONFIG_PLAY_CE.*play_skin.c" "$meson" ||
+    printf "\narm_ss.add(when: 'CONFIG_PLAY_CE', if_true: [files('play_ce.c', 'play_skin.c'), zlib])\n" >> "$meson"
+grep -q '^config PLAY_CE$' "$kconfig" || cat >> "$kconfig" <<'EOF'
 
 config PLAY_CE
     bool

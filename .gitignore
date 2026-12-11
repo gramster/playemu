@@ -1,0 +1,19 @@
+# Local build trees and user data. Never commit firmware or factory SD content.
+/.qemu-src/
+/.build/
+/firmware-sources/
+/sdcard/
+/sdcard_rw/
+/user-data/
+__pycache__/
+*.pyc
+*.ppf
+*.ptf
+*.bin
+*.elf
+*.img
+*.zip
+*.wav
+*.trace
+*.log
+.DS_Store

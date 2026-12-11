@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Opt-in stock-firmware project load and playback using local factory ZIPs.
 
-All extracted content, SD images and recordings stay in emulator/.build/.
+All extracted content, SD images and recordings stay in .build/.
 Requires the neighboring freeplay repository for its minimal FAT32 image writer.
 """
 
@@ -49,7 +49,7 @@ def prepare_card(machine: str, archive: Path, card: Path, fat):
     prefix, project = PROJECTS[machine]
     source = card.parent / f"{machine}-stock-fat32.img"
     if not source.exists():
-        raise FileNotFoundError(f"{source}: run make -C emulator fat32-smoke")
+        raise FileNotFoundError(f"{source}: run make fat32-smoke")
     shutil.copyfile(source, card)
     files = {"patterns": 0, "samples": 0}
     fs = fat(str(card))

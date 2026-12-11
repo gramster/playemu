@@ -1,198 +1,226 @@
-# Play firmware emulator
+# PlayEmu
 
-This directory contains a QEMU machine for the Play family. It boots Arm
-firmware bytes; it is separate from Moth's host-compiled `play-sim` UI simulator.
-The machines are `play-k66` (Cortex-M4F) and `play-rt`/`play-plus`
-(Cortex-M7), each with a minimal CPU, memory map, and early peripheral model.
-Unmodeled accesses are logged. The current smoke checkpoints do **not** show
-that stock firmware reaches the UI or validate physical hardware.
+PlayEmu runs Polyend Play K66, Play RT, and Play+ firmware in a custom QEMU
+machine. The faceplate, EVE screen, LEDs, audio, controls, and input handling
+are native C code. **Running the emulator does not require Python.** Python is
+used by QEMU's build system and by optional diagnostic tests.
 
-## Set up on the repository volume
+**Independent project.** PlayEmu is not affiliated with, endorsed by, or
+supported by Polyend. Polyend, Play, and Play+ are trademarks of Polyend. Their names are used
+here only to identify compatible hardware.
 
-```sh
-make -C emulator setup
-make -C emulator build
-make -C emulator fixtures
-make -C emulator smoke
-```
+![PlayEmu running Play+ stock firmware with the native faceplate](docs/images/playemu-play-plus.png)
 
-`setup` clones pinned QEMU v11.0.1 into `emulator/.qemu-src/`, preferring the
-local `../delugemu/qemu` source if present. This is an independent checkout;
-the dirty Delugemu source and build directories are never modified. Set
-`QEMU_SEED=/path/to/qemu` to use another local source. The scripts and source
-here are tracked, while QEMU and its build outputs stay in the repository's
-ignored directories. No part of the build uses `/private/tmp`.
-`build` can copy the Python packages from Delugemu's existing QEMU build into
-`emulator/.build/python-site/` when package installation is unavailable; this
-copy is local to this repo and does not alter Delugemu.
+The project supplies emulator code and an unbranded faceplate. It does **not**
+ship Polyend firmware, factory SD files, projects, samples, or presets. Owners
+obtain those files through their own Polyend account. The launcher never
+downloads them. All local firmware and SD files are ignored by Git.
 
-`fixtures` checks the exact SHA-256 of each user-provided stock PPF, splits the
-original Play's two Intel HEX streams, and emits flat local binaries plus a
-manifest into `.build/firmware/`. Firmware bytes are never tracked. `smoke`
-checks all three stock reset paths: K66 initializes I2C0 and I2C2, handles
-an audio DMA interrupt, configures the codec, starts ADC conversion, and reads
-FT81x ID over SPI2; RT Play and Play+ initialize their codec
-and keypad buses, read FT81x ID `0x7c`, and submit a first display swap. K66
-also submits its first display swap. The
-first lists clear the panel to black, then all three submit drawing commands
-and a second display swap through the FT81x command FIFO. With an attached
-FAT32 card, all three build main-screen display lists and issue menu labels.
-The local graphic panel displays EVE output and sends pad clicks to the stock
-firmware. Its renderer retains bitmap handle state across the first 32 swaps
-and draws the stock rounded rectangles and lines with subpixel coverage.
+## Status
 
-`make -C emulator frames` captures the second EVE swap from each stock image
-and writes `emulator/.build/frames/play-*.ppm`. Its headless renderer handles
-the observed bitmap, custom-font text, lines, rectangles, and clear
-instructions. All three second frames show the same centered Polyend startup
-bitmap. Later swaps can contain stock menu text. In a captured Play+
-main-screen sequence, the first two swaps matched FreePlay's EVE renderer
-exactly; the next two differed by at most one RGB level in 488 of 76,800
-pixels. Other graphics paths still need validation.
-An audit of 505 locally captured stock display lists found no unsupported
-opcode before the first `DISPLAY` instruction. The renderer now stops at that
-instruction even when stale bytes occupy its reserved argument bits; this
-removes stray left-edge glyphs from the Play+ text-entry screen.
-The binary `*.swap2.peve` files beside the PPMs contain the 1 MiB EVE RAM_G
-and 8 KiB RAM_DL snapshot for further renderer work.
+| Machine | CPU | Stock UI and controls | Audio | USB MIDI |
+| --- | --- | --- | --- | --- |
+| `play-k66` | Cortex-M4F | Boots and accepts pads, buttons, encoders | System audio modeled | MIDI bridge available |
+| `play-rt` | Cortex-M7 | Boots and accepts pads, buttons, encoders | System audio modeled | MIDI bridge available |
+| `play-plus` | Cortex-M7 | Boots and accepts pads, buttons, encoders | System audio modeled | MIDI input and output tested |
 
-`make -C emulator ui-smoke` boots the three stock images with populated FAT32
-cards, captures their main-screen EVE swap, and checks that the lists
-contain custom-font glyphs and visible pixels on both sides of the panel.
-The generated `emulator/.build/frames/play-*-ui.ppm` files are headless
-previews; EVE effects and input are still incomplete.
+The three stock images reach their main screens on FAT32 cards in automated
+tests. A Play+ run also received MIDI notes from a Yamaha MODX through
+CoreMIDI. These results do not validate timing or all hardware behavior. The
+15 knob graphics are still placeholders. See [boot milestones](BOOT_MILESTONES.md)
+for detailed evidence and limitations.
 
-QEMU number keys `1` through `0` enter the first ten left-keypad scancodes.
-On K66, the TCA8418 event FIFO is read over I2C0 after a PORTE IRQ63; on RT
-Play and Play+, it is read over LPI2C1 after a GPIO2 IRQ83. `make -C emulator
-input-smoke` sends `sendkey 1` through the QEMU monitor and checks that press
-and release reach each stock firmware, cause another display swap, and do not
-request a reset. Moth's tested 160-pad keymap is also present byte-for-byte
-in all three stock images. `make -C emulator panel-input-smoke` clicks the
-first and last pads and verifies both keypad buses on all three boards.
+## Build from a clean checkout
 
-Run the unbranded graphic panel after `make -C emulator build` and
-`make -C emulator fat32-smoke`:
+The checked build uses QEMU 11.0.1, pinned by commit in `setup-qemu.sh`.
+`make build` keeps its QEMU checkout, Python build environment, and outputs
+under this repository's ignored `.qemu-src/` and `.build/` directories.
+`../delugemu` is an optional local source seed for faster offline setup; no
+sibling repository is required. No build step uses `/private/tmp` for its
+working directory.
+
+### macOS
+
+Install Apple's Command Line Tools and Homebrew build dependencies:
 
 ```sh
-make -C emulator panel MACHINE=play-k66
-make -C emulator panel MACHINE=play-rt
-make -C emulator panel MACHINE=play-plus
+xcode-select --install
+brew install git python meson ninja pkg-config glib pixman sdl2 zlib
 ```
 
-The panel runs the selected stock firmware in QEMU, displays the latest EVE
-frame, and sends mouse clicks on the 20 by 8 pad grid as press and release
-events. Number keys 1 through 0 send the original ten left-keypad scancodes.
-The faceplate uses measured control positions from the supplied line image and
-colors/material from the supplied photo; see [skin measurements](skin/README.md).
-Its native 1536×1128 image contains a pixel-exact 320×240 screen. On a
-1920×1080 desktop the window trims the unused top and bottom margins to keep
-the controls and display at native resolution; it halves the preview if the
-desktop is smaller. `python3 panel.py --full-size` forces the complete native
-image when run from the emulator directory. Screen/right buttons and
-encoder push now reach the stock 12-way GPIO mux on all three boards: GPIOA
-on K66, GPIO2 selects plus GPIO1 input on RT Play and Play+. Scroll over the
-main encoder or any of the 15 knobs to turn it. K66 receives encoder pin
-interrupts; RT Play and Play+ read the ENC1 position counter. The knobs feed
-the stock ADC channels behind the shared 15-slot mux. The panel also displays
-the stock RGB pad colors decoded from each board's 322-LED SPI DMA frame.
-Knob graphics remain placeholders. Display workflows outside the captured
-stock screens still need visual validation.
-Closing the window terminates its QEMU process. The panel and its local
-snapshots are under `emulator/.build/panel/`.
-QEMU's copy-on-write SD overlays for the panel and snapshot-based smoke checks
-use `qemu-tmp` under their `.build` output directory; they do not consume the
-system temp volume.
-
-`make -C emulator card-smoke` attaches a generated blank 64 MiB card to each
-profile and checks stock SD commands. The QEMU card-backed controller is
-selected with `-drive if=sd,format=raw,file=<image>`; without a drive, the
-fast no-card placeholder remains in use. All three stock images initialize
-the card and reach CMD17. `make -C emulator fat32-smoke` generates separate
-writable MBR/FAT32 cards and verifies that all three images create
-`FIRMWARE`, `SAMPLES`, and `PROJECTS`; Play+ also creates `PATCHES`. The check
-then reboots each image against its populated card and observes sector reads.
-It also checks that none requests a software reset during the second boot.
-`make -C emulator knob-ui-smoke` waits for each stock main screen to settle,
-then verifies that turns on knob 5 change rendered pixels while the idle
-screen remains fixed.
-`make -C emulator led-smoke` mounts those FAT32 cards, waits for the stock
-LED DMA interrupt, and checks that all three firmwares produce the same
-colored 322-LED frame. Set `PLAY_EVE_SNAPSHOT=<prefix>` when running QEMU
-directly to save the latest decoded colors in `<prefix>.latest.pled`.
-`make -C emulator midi-uart-smoke` checks three-byte receive and transmit
-through the K66 UART4 and RT LPUART4 register models, each connected to a
-QEMU host pipe. This verifies the DIN register and byte transport, but does
-not exercise the stock firmware's MIDI parser.
-`make -C emulator usb-midi-smoke` attaches a virtual USB host to serial port
-1, enumerates all three stock images, and sends separate USB MIDI note on/off
-packets. The K66 USB FS model uses its BDT and IRQ53; the RT boards use their
-USB1 queue heads and IRQ113. K66's stock configuration descriptor places MIDI
-OUT on endpoint 5 and MIDI IN on endpoint 4. The RT boards use endpoint 1.
-The second serial pipe carries raw four-byte USB MIDI event packets in both
-directions; for example, `-serial none -serial pipe:/path/to/usb-midi`.
-On macOS, `make -C emulator midi-bridge` builds a small CoreMIDI bridge.
-Launch the graphic panel with `--usb-midi` to expose virtual CoreMIDI input
-and output ports named `Play CE <machine>`; desktop MIDI apps can then send
-notes to the stock firmware and receive its USB MIDI output. Run
-`make -C emulator midi-bridge-smoke` to check note and SysEx traffic in both
-directions through the bridge. The ports exist while the panel is open.
-`make -C emulator usb-midi-loopback-smoke` also builds the Play+ USB loopback
-app with the repo-local Arm toolchain and checks that note on/off packets return
-byte for byte through USB IN. With `../moth-sdk` available,
-`make -C emulator usb-midi-moth-smoke` builds a K66 loopback fixture from
-Moth's SDK, keeping all compiler outputs in ignored `emulator/.build/`, and
-checks the same round trip on endpoints 3 OUT and 4 IN. Stock firmware accepts
-and rearms the OUT endpoint in all three models. Its MIDI parser and stock
-USB IN behavior still need direct verification.
-`make -C emulator audio-smoke` verifies RT Play and Play+ take periodic eDMA0
-half-buffer interrupts, execute their stock audio callbacks, and keep drawing
-the display. K66's DMA1 audio interrupt is covered by `smoke`.
-The panel accepts `--audio` to play the stock 44.1 kHz stereo stream through
-macOS CoreAudio, or `--record-wav <path>` to save it through QEMU's WAV backend.
-The local QEMU build carries the Delugemu CoreAudio patch for host sample-rate
-and multichannel layouts. The panel also uses an audio staging queue and a
-larger CoreAudio buffer for steadier live playback. Both board models schedule
-their 128-frame DMA blocks from an absolute 44.1 kHz sample clock, keeping
-playback speed stable when a QEMU callback runs late.
-`make -C emulator audio-output-smoke` checks a valid WAV stream from each
-board. The empty test cards contain no samples, so those recordings are silent.
-`make -C emulator sample-import-smoke` copies each populated test card, adds
-a one-second WAV, imports it through the stock menu, and verifies that the
-imported PCM payload matches on K66 Play, RT Play, and Play+.
-`make -C emulator sample-playback-smoke` then places a stock step trigger,
-presses Play, and verifies matching 440 Hz output from all three QEMU WAV
-recordings.
-
-For a local test with full factory projects, run `make -C emulator fat32-smoke`
-and then:
+QEMU's configure step may install its pinned Python build packages into a
+repo-local virtual environment. If network access is blocked, set
+`QEMU_SEED=/path/to/an/existing/qemu` to reuse its source and Python build
+packages, or install the packages named by `build-qemu.sh` yourself. A local
+seed is an optimization, not a runtime dependency.
 
 ```sh
-python3 emulator/factory_project_smoke.py \
-  --play-zip "$HOME/Downloads/Polyend_Play_SD_1.4-20231117.zip" \
-  --plus-zip "$HOME/Downloads/Play_Plus_SD_1.3.0.zip"
+make setup
+make build
+make .build/ppf-extract
 ```
 
-This opt-in check uses the neighboring `freeplay` repository's FAT32 writer.
-It opens House on K66 Play and RT Play, and Play+ Beatz on Play+, through the
-stock project browser, checks that every project pattern and sample reaches
-the workspace, presses Play, and verifies nonzero stereo output. It only
-writes extracted factory files, card images, and recordings to ignored
-`emulator/.build/` paths; do not add those files to Git.
+### Linux
 
-The `play-k66` machine maps 2 MiB flash, 64 KiB lower SRAM, 192 KiB upper
-SRAM, 32 MiB external SDRAM, and the K66 peripheral window. The RT machines
-map FlexSPI flash, ITCM, DTCM, OCRAM, and two 16 MiB SDRAM windows. Play+ also
-copies code into ITCM during startup. These are candidate addresses from the
-stock and Moth SDK analyses. Moth images remain an epic task.
+Install a C compiler and QEMU's build dependencies. On Debian or Ubuntu:
 
-The pinned QEMU commit is `6e9a825c1d4e7b62d072e99a89ecd1a74c7f0d55`.
-The emulator's machine source is GPL-2.0-or-later because it links into QEMU.
+```sh
+sudo apt install build-essential git python3 python3-venv python3-pip \
+  meson ninja-build pkg-config libglib2.0-dev libpixman-1-dev \
+  libsdl2-dev zlib1g-dev libpulse-dev dosfstools mtools rsync libarchive-tools
+make setup
+make build
+make .build/ppf-extract
+```
 
-See [BOOT_MILESTONES.md](BOOT_MILESTONES.md) for the observed reset trace and
-the next stock firmware checkpoints. The graphic skin now uses the same EVE
-snapshot and keypad event paths as the headless checks.
-For display diagnosis, set `PLAY_EVE_SNAPSHOT_MAX` to a value from 2 through 32
-alongside `PLAY_EVE_SNAPSHOT=<prefix>` to capture later EVE swaps, or set
-`PLAY_EVE_SNAPSHOT_LATEST=1` to atomically publish a live
-`<prefix>.latest.peve` snapshot at every swap.
+The Linux launcher uses QEMU's SDL display and PulseAudio. On macOS it uses
+the Cocoa display and CoreAudio. The QEMU machine code is portable; the
+current launcher and folder backed SD workflow are tested on macOS and use
+Bash on Linux. A Windows launcher and installer have not been produced.
+
+## Run
+
+Select a firmware image you own. `.bin` and `.elf` images run directly. A
+Polyend `.ppf` is extracted by the included **C** tool on launch; the resulting
+local `.bin` files stay under `.build/user/firmware/`.
+
+```sh
+# The original Play update contains both K66 and RT firmware streams.
+./run-panel.sh play-k66 --firmware /path/to/PolyendPlay_v1.6.0.ppf
+./run-panel.sh play-rt  --firmware /path/to/PolyendPlay_v1.6.0.ppf
+
+# Play+ uses its own image and SD content.
+./run-panel.sh play-plus --firmware /path/to/PlayPlus_v1.3.0.ppf
+```
+
+The first run creates a local 256 MiB or larger FAT32 card in the user data
+directory. To import a **previously downloaded** factory SD ZIP, pass it on
+the first launch while the selected card folder is empty:
+
+```sh
+./run-panel.sh play-rt --firmware /path/to/PolyendPlay_v1.6.0.ppf \
+  --factory-zip /path/to/Polyend_Play_SD_1.4-20231117.zip
+./run-panel.sh play-plus --firmware /path/to/PlayPlus_v1.3.0.ppf \
+  --factory-zip /path/to/Play_Plus_SD_1.3.0.zip
+```
+
+K66 and RT Play share the Play SD folder; Play+ has a separate one. Automatic
+first run import happens only when the selected firmware matches one of the
+three verified stock binaries and the card folder is empty. The ZIP is
+extracted into the ignored user data folder, preserving its projects, samples,
+and Play+ patches. Later launches reuse the image and do not reimport or
+replace existing files. An empty ZIP choice creates a blank FAT32 card.
+
+`make panel MACHINE=play-rt` runs the configured firmware, and `make menu`
+opens a launcher menu. On macOS the menu uses native file and folder pickers;
+on Linux it uses the terminal. It offers device selection, a firmware image,
+the firmware folder, an SD folder or raw image, a factory ZIP, audio, and USB
+MIDI. These settings are stored as plain data in `.build/user/settings.conf`.
+Set `PLAYEMU_DATA_DIR` to move settings, card folders, cached images, and MIDI
+pipes to another durable location. For an installed app, use a user data
+directory rather than the application bundle.
+
+The CLI overrides menu settings without changing them:
+
+```sh
+./run-panel.sh --help
+./run-panel.sh play-plus --firmware /path/to/custom.bin --sd /path/to/card_rw
+./run-panel.sh play-rt --no-audio --headless
+```
+
+## SD folders and images
+
+`--sd` accepts an existing raw FAT image or a folder. A folder is formatted
+into a power of two sized FAT32 image (minimum 256 MiB) under the durable user
+data directory. QEMU sees a real SD card. On macOS, the formatter uses the
+built-in `hdiutil`, `newfs_msdos`, `diskutil`, and `rsync`; on Linux it uses
+`mkfs.fat`, `mcopy`, and `rsync`. No system temp volume is used for these
+images. Stock RT Play reached its UI on a card produced by this formatter.
+
+An ordinary folder is treated as a read-only source: guest changes are
+discarded after the run. If its name ends in `_rw`, guest changes are mirrored
+back when QEMU closes normally. If you edit the host folder while QEMU runs,
+write-back merges additions and changes without deleting host files. If QEMU
+crashes, the cached image remains in `images/` for recovery and the source
+folder is left alone. An explicit raw image is directly writable and persists
+guest changes. Only run one emulator against a given image at a time.
+
+To build an image manually:
+
+```sh
+./mk-sd.sh /path/to/card-folder /path/to/play-sd.img
+./run-panel.sh play-rt --sd /path/to/play-sd.img \
+  --firmware /path/to/custom.bin
+```
+
+## Faceplate controls
+
+- Left click and hold a pad or button to press it. Right click toggles a
+  latch; right click again or press Escape to release it. Orange marks active
+  controls.
+- Computer Shift holds the Play Shift button. Number keys `1` through `0`
+  trigger the first ten left keypad scancodes.
+- Click the left or right half of an encoder for one step. Hold and drag for
+  repeated steps; the mouse wheel also turns it. The **outlined center of the
+  main encoder** is its push area.
+
+The faceplate uses measured geometry from the supplied line art, a
+logo-free redraw, and photo-derived colors. The native 1536×1040 view crops
+only unused margins from the 1536×1128 asset. The EVE display is exactly
+320×240 physical pixels within it. See [skin measurements](skin/README.md).
+
+## Audio and MIDI
+
+System audio is enabled by default; pass `--no-audio` if no output device is
+available. The project previously verified clean, correct-speed stock audio
+on macOS. USB MIDI via CoreMIDI uses a small native C bridge:
+
+```sh
+make midi-bridge
+./run-panel.sh play-plus --usb-midi --firmware /path/to/PlayPlus_v1.3.0.ppf
+```
+
+Route a physical MIDI keyboard to the `PlayEmu play-plus` virtual input in a
+CoreMIDI routing tool. In stock Play+ settings, select USB as the Notes In
+source. The emulator can expose USB MIDI input and output, but the firmware's
+own settings determine what it listens to and transmits.
+
+## Tests and debugging
+
+Tests use Python for orchestration and comparison; they are not part of the
+interactive emulator. Put the owner-supplied Play and Play+ `.ppf` files in
+ignored `firmware-sources/`, then run:
+
+```sh
+make fixtures
+make smoke
+make fat32-smoke
+make panel-input-smoke
+make ui-smoke
+```
+
+`make fixtures` verifies the two known PPF hashes and emits local binaries.
+`make panel-input-smoke` exercises both pad buses, Shift, latches, buttons,
+encoder directions, and knobs on all three stock images. `make ui-smoke`
+checks stock main-screen display lists. Some specialized tests need optional
+owner content or a custom firmware and are described in
+[debugging](DEBUGGING.md). Factory downloads and generated images stay in
+ignored directories and must never be added to Git.
+
+The launcher forwards arguments after `--` to QEMU. Examples for GDB,
+logging, EVE snapshots, and QMP are in [DEBUGGING.md](DEBUGGING.md).
+
+## Source layout
+
+- `qemu/play_ce.c`: K66, RT and Play+ machines and peripheral models.
+- `qemu/play_skin.c`: native faceplate, EVE renderer and LED composite.
+- `run-panel.sh`, `sd-folder.sh`, `mk-sd.sh`: launch, SD folder import and
+  write-back.
+- `ppf-extract.c`: native owner-supplied firmware extractor.
+- `skin/`: measured layout, generated unbranded art, and design notes.
+- `*_smoke.py`: optional headless regression tests.
+
+Code is GPL-2.0-or-later. EVE raster coverage derived from FreePlay's
+MIT-licensed renderer is noted in `third_party/FreePlay-LICENSE`.
+Moth SDK keypad and button mappings are credited in the source and
+`third_party/Moth-LICENSE`.

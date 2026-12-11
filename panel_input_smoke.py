@@ -12,7 +12,7 @@ from qemu_env import snapshot_env
 from skin.layout import (ENCODER, LEFT_BUTTONS, PAD_H, PAD_W, PAD_X, PAD_Y,
                          PANEL_H, PANEL_W, RIGHT_BUTTONS, KNOB_X, KNOB_Y,
                          KNOB_SIZE, SCREEN_H,
-                         SCREEN_W, hit_pad, scaled)
+                         SCREEN_W, hit_pad, hit_button, hit_rotary, scaled)
 
 
 SNAPSHOT_SIZE = 12 + RAM_G_BYTES + RAM_DL_BYTES
@@ -29,12 +29,27 @@ def send(proc, payload):
             return
 
 
-def pointer(proc, x, y, down):
+def pointer(proc, x, y, down, button="left"):
     axes = [{"type": "abs", "data": {"axis": axis, "value":
              round(value * 32767 / (extent - 1))}}
             for axis, value, extent in (("x", x, PANEL_W), ("y", y, PANEL_H))]
     send(proc, {"execute": "input-send-event", "arguments": {"events":
-         axes + [{"type": "btn", "data": {"button": "left", "down": down}}]}})
+         axes + [{"type": "btn", "data": {"button": button, "down": down}}]}})
+
+
+def key(proc, qcode, down):
+    send(proc, {"execute": "input-send-event", "arguments": {"events": [
+        {"type": "key", "data": {"key": {"type": "qcode", "data": qcode},
+                               "down": down}}]}})
+
+
+def wait_trace(proc, trace, expected, previous=0):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and proc.poll() is None:
+        if trace.read_text(errors="replace").count(expected) > previous:
+            return
+        time.sleep(0.1)
+    raise RuntimeError(f"missing {expected}")
 
 
 def click(proc, trace, source, codes, x, y):
@@ -104,6 +119,40 @@ def check(qemu, firmware, card, machine, out_dir):
                         raise RuntimeError(f"{machine} did not poll button {channel}")
                 finally:
                     pointer(proc, x, y, False)
+            # A right click latches a button through the stock mux. The
+            # physical Shift key must address the same mux channel as Shift.
+            box = RIGHT_BUTTONS[-1]
+            bx, by, bw, bh = box
+            x, y = scaled(bx + bw // 2), scaled(by + bh // 2)
+            expected = f"{source}: active button channel 10, mux code 10"
+            previous = trace.read_text(errors="replace").count(expected)
+            pointer(proc, x, y, True, "right")
+            pointer(proc, x, y, False, "right")
+            wait_trace(proc, trace, expected, previous)
+            pointer(proc, x, y, True, "right")
+            pointer(proc, x, y, False, "right")
+            previous = trace.read_text(errors="replace").count(expected)
+            key(proc, "shift", True)
+            wait_trace(proc, trace, expected, previous)
+            key(proc, "shift", False)
+            # The two keypad buses can remain active together via a latch.
+            x0, y0 = scaled(PAD_X[0] + PAD_W // 2), scaled(PAD_Y[0] + PAD_H // 2)
+            x1, y1 = scaled(PAD_X[-1] + PAD_W // 2), scaled(PAD_Y[-1] + PAD_H // 2)
+            expected = f"{sources[0]}: keypad event 88"
+            previous = trace.read_text(errors="replace").count(expected)
+            pointer(proc, x0, y0, True, "right")
+            pointer(proc, x0, y0, False, "right")
+            wait_trace(proc, trace, expected, previous)
+            expected = f"{sources[1]}: keypad event 93"
+            previous = trace.read_text(errors="replace").count(expected)
+            pointer(proc, x1, y1, True)
+            wait_trace(proc, trace, expected, previous)
+            pointer(proc, x1, y1, False)
+            expected = f"{sources[0]}: keypad event 08"
+            previous = trace.read_text(errors="replace").count(expected)
+            pointer(proc, x0, y0, True, "right")
+            pointer(proc, x0, y0, False, "right")
+            wait_trace(proc, trace, expected, previous)
             bx, by, bw, bh = ENCODER
             x, y = scaled(bx + bw // 2), scaled(by + bh // 2)
             axes = [{"type": "abs", "data": {"axis": axis, "value":
@@ -180,8 +229,8 @@ def check(qemu, firmware, card, machine, out_dir):
             if proc.poll() is None:
                 proc.terminate()
             proc.wait(timeout=3)
-    print(f"Stock {machine} polled both pad buses, screen/encoder/right "
-          "buttons, both encoder directions, and knob slots 0 and 14")
+    print(f"Stock {machine} polled both pad buses, latched pads/buttons, "
+          "keyboard Shift, both encoder directions, and knob slots 0 and 14")
 
 
 def main():
@@ -199,6 +248,17 @@ def main():
             if hit_pad(scaled(px + PAD_W // 2),
                        scaled(py + PAD_H // 2)) != row * 20 + col:
                 raise RuntimeError(f"skin pad {row * 20 + col} misses its hit area")
+    for box, channel in ((LEFT_BUTTONS[0], 0), (ENCODER, 6),
+                         (RIGHT_BUTTONS[-1], 10)):
+        x, y, w, h = box
+        if hit_button(scaled(x + w // 2), scaled(y + h // 2)) != channel:
+            raise RuntimeError(f"skin button {channel} misses its hit area")
+    for box in (ENCODER, (KNOB_X[0], KNOB_Y[0], KNOB_SIZE, KNOB_SIZE)):
+        x, y, w, h = box
+        if hit_rotary(scaled(x + w // 4), scaled(y + h // 2))[2] != -1:
+            raise RuntimeError("left encoder half is not counterclockwise")
+        if hit_rotary(scaled(x + 3 * w // 4), scaled(y + h // 2))[2] != 1:
+            raise RuntimeError("right encoder half is not clockwise")
     for machine in ("play-k66", "play-rt", "play-plus"):
         check(args.qemu, args.firmware_dir / f"{machine}.bin",
               args.card_dir / f"{machine}-stock-fat32.img", machine,

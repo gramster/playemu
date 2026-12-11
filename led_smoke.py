@@ -55,14 +55,12 @@ def main() -> None:
                          machine, args.out_dir)
         for machine in ("play-k66", "play-rt", "play-plus")
     }
-    if frames["play-k66"] != frames["play-rt"]:
-        raise RuntimeError("K66 and RT startup LED frames differ")
-    plus = frames["play-plus"]
-    if plus == frames["play-rt"]:
-        raise RuntimeError("Play+ frame unexpectedly uses the K66/RT encoding")
-    if any(plus[i:i + 3] != plus[i + 3:i + 6]
-           for i in range(0, len(plus), 6)):
-        raise RuntimeError("Play+ physical slots were not paired for the skin")
+    if len(set(frames.values())) != 1:
+        raise RuntimeError("stock startup LED frames differ across Play boards")
+    for machine, frame in frames.items():
+        if any(frame[i:i + 3] != frame[i + 3:i + 6]
+               for i in range(0, len(frame), 6)):
+            raise RuntimeError(f"{machine} indexed LED slots were not paired for the skin")
     for machine, pixels in frames.items():
         lit = sum(any(pixels[i:i + 3]) for i in range(0, len(pixels), 3))
         if lit == 0:

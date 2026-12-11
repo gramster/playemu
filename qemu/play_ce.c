@@ -507,7 +507,6 @@ typedef struct PlayRTMachine {
     uint8_t knob_phase[15];
     int last_knob;
     unsigned knob_sample_logs;
-    bool plus_led_frame;
 } PlayRTMachine;
 
 #define TYPE_PLAY_K66_MACHINE MACHINE_TYPE_NAME("play-k66")
@@ -750,7 +749,7 @@ static void play_eve_snapshot(const uint8_t *mem, uint16_t dl_bytes,
 }
 
 /* Keep decoded LED colors separate from EVE display snapshots. */
-static void play_led_snapshot(hwaddr source, bool plus_frame)
+static void play_led_snapshot(hwaddr source)
 {
     const char *prefix = getenv("PLAY_EVE_SNAPSHOT");
     uint8_t wire[322 * 24];
@@ -771,33 +770,20 @@ static void play_led_snapshot(hwaddr source, bool plus_frame)
             fclose(raw);
         }
     }
-    if (plus_frame) {
-        /* Stock Play+ sends 161 entries, each three 16-byte channel runs.
-         * Duplicate each slot for the skin's 322-entry LED overlay. */
-        for (unsigned led = 0; led < 161; led++) {
-            uint8_t color[3] = {0};
-            for (unsigned component = 0; component < 3; component++) {
-                for (unsigned bit = 1; bit <= 8; bit++) {
-                    color[component] = (color[component] << 1) |
-                        (wire[led * 48 + component * 16 + bit] == 0x07);
-                }
-            }
-            for (unsigned copy = 0; copy < 2; copy++) {
-                memcpy(&rgb[(led * 2 + copy) * 3], color, 3);
+    /* All three stock images encode 161 indexed outputs in three 16-byte
+     * channel runs. The skin keeps a 322-entry overlay, so mirror each
+     * indexed color into its two display slots. Physical RGB order remains
+     * unverified; retain the raw channel order here. */
+    for (unsigned led = 0; led < 161; led++) {
+        uint8_t color[3] = {0};
+        for (unsigned component = 0; component < 3; component++) {
+            for (unsigned bit = 1; bit <= 8; bit++) {
+                color[component] = (color[component] << 1) |
+                    (wire[led * 48 + component * 16 + bit] == 0x07);
             }
         }
-    } else {
-        for (unsigned led = 0; led < 322; led++) {
-            uint8_t gbr[3] = {0};
-            for (unsigned byte = 0; byte < 3; byte++) {
-                for (unsigned bit = 0; bit < 8; bit++) {
-                    gbr[byte] = (gbr[byte] << 1) |
-                        (wire[led * 24 + byte * 8 + bit] == 0x07);
-                }
-            }
-            rgb[led * 3] = gbr[2];
-            rgb[led * 3 + 1] = gbr[0];
-            rgb[led * 3 + 2] = gbr[1];
+        for (unsigned copy = 0; copy < 2; copy++) {
+            memcpy(&rgb[(led * 2 + copy) * 3], color, 3);
         }
     }
     play_skin_leds(play_skin, rgb);
@@ -1364,7 +1350,7 @@ static void play_k66_led_dma_complete(void *opaque)
                 play_k66_dma_reg(s, 0x1008, 4),
                 play_k66_dma_reg(s, 0x1006, 2));
     }
-    play_led_snapshot(source, false);
+    play_led_snapshot(source);
     play_k66_dma_set(s, 0x1000, source + count, 4);
     play_k66_dma_set(s, 0x1016, 0, 2);
     play_k66_dma_set(s, 0x101c,
@@ -3349,7 +3335,7 @@ static void play_rt_led_dma_complete(void *opaque)
                 play_rt_dma_reg(s, tcd + 8, 4),
                 play_rt_dma_reg(s, tcd + 6, 2));
     }
-    play_led_snapshot(source, s->plus_led_frame);
+    play_led_snapshot(source);
     play_rt_dma_set(s, tcd + 0x16, 0, 2); /* TX CITER exhausted. */
     play_rt_dma_set(s, tcd, source + count, 4);
     play_rt_dma_set(s, tcd + 0x1c,
@@ -4040,8 +4026,6 @@ static void play_rt_common_init(MachineState *machine, hwaddr image_base)
     PlayRTMachine *s = (PlayRTMachine *)machine;
     DeviceState *core;
     Clock *clock = clock_new(OBJECT(machine), "coreclk");
-
-    s->plus_led_frame = image_base == 0x60030000;
 
     memset(s->knob_phase, 1, sizeof(s->knob_phase));
     s->last_knob = -1;

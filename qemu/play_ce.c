@@ -514,6 +514,8 @@ typedef struct PlayRTMachine {
     bool latched_pad[2][128];
     uint16_t latched_buttons;
     bool shift_down;
+    bool is_plus;
+    bool direct_button12_down;
     bool gesture_active;
     int gesture_x, gesture_y, gesture_steps, gesture_knob, gesture_direction;
     unsigned button_sample_logs;
@@ -3658,6 +3660,10 @@ static uint64_t play_rt_gpio1_read(void *opaque, hwaddr offset, unsigned size)
                               channel, code);
             }
         }
+        if (s->is_plus) {
+            if (s->direct_button12_down) value |= 1u << 20;
+            else value &= ~(1u << 20);
+        }
     }
     return value;
 }
@@ -3796,6 +3802,13 @@ static void play_rt_input_event(DeviceState *dev, QemuConsole *src,
         InputKeyEvent *key = event->u.key.data;
         int qcode = qemu_input_key_value_to_qcode(key->key);
         unsigned code;
+
+        /* The stock Play+ has a direct GPIO input with logical button ID
+         * 12. Its faceplate label is unknown, so F12 is a test input only. */
+        if (s->is_plus && qcode == Q_KEY_CODE_F12) {
+            s->direct_button12_down = key->down;
+            return;
+        }
 
         if (qcode == Q_KEY_CODE_SHIFT || qcode == Q_KEY_CODE_SHIFT_R) {
             s->shift_down = key->down;
@@ -4263,6 +4276,8 @@ static void play_rt_common_init(MachineState *machine, hwaddr image_base)
     PlayRTMachine *s = (PlayRTMachine *)machine;
     DeviceState *core;
     Clock *clock = clock_new(OBJECT(machine), "coreclk");
+
+    s->is_plus = image_base == 0x60030000u;
 
     memset(s->knob_phase, 1, sizeof(s->knob_phase));
     s->last_knob = -1;

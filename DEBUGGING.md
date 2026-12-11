@@ -91,6 +91,10 @@ swap files for startup sequence analysis.
 
 ## Audio and SD investigation
 
+On Play+, F12 drives the separate active-high GPIO1_IO20 input used by the
+stock firmware's logical button ID 12. This is a diagnostic key binding;
+the physical button's label and role have not been established.
+
 Set `PLAY_AUDIO_TRACE=1` or `PLAY_USB_TRACE=1` before launching to log the
 audio queue or USB endpoint behavior. The normal launcher sends audio to the
 system device. For a WAV capture, run the built QEMU binary directly with

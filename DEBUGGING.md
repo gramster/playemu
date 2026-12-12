@@ -47,6 +47,13 @@ samples, SD transfers, audio, and USB messages. `guest_errors` reports bad
 guest accesses. `int` records exceptions and can be very large. Start with
 `unimp,guest_errors` and add `int` when tracking a reset or fault.
 
+For Play RT/Play+ keypad failure testing, set `PLAY_I2C1_NO_KEYPAD=1` before
+launching. The model then NACKs address `0x34` on LPI2C1 while leaving the
+LPI2C2 keypad available. This tests an application's partial initialization
+and recovery paths; it does not reproduce every physical bus fault. GPIO2
+PSR reads also reflect driven output pins, including all four control mux
+select lines.
+
 QEMU trace events can be enabled separately:
 
 ```sh

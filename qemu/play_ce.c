@@ -3259,7 +3259,9 @@ static void play_rt_lpi2c_write(void *opaque, hwaddr offset,
             s->codec_selected = s->bus_index == 1 &&
                                 ((value >> 1) & 0x7f) == 0x0a;
             s->codec_read = !!(value & 1);
-            s->key_selected = ((value >> 1) & 0x7f) == 0x34;
+            s->key_selected = ((value >> 1) & 0x7f) == 0x34 &&
+                              !(s->bus_index == 1 &&
+                                getenv("PLAY_I2C1_NO_KEYPAD"));
             s->key_read = !!(value & 1);
             if (s->key_selected && !s->key_read) {
                 s->key_expect_register = true;

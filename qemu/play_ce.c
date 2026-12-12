@@ -3096,6 +3096,9 @@ static uint32_t play_rt_gpt1_clock_hz(PlayRTMachine *s)
     if (source == 5u) {
         return (s->gpt1_cr & (1u << 10)) ? 24000000u : 0u;
     }
+    if (source == 4u) {
+        return 32768u;
+    }
     if (source != 1u) {
         return 0u;
     }

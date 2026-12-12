@@ -19,6 +19,7 @@
 #include "hw/sd/sdhci.h"
 #include "qemu/units.h"
 #include "qemu/timer.h"
+#include "qemu/host-utils.h"
 #include "qemu/log.h"
 #include "qemu/audio.h"
 #include "chardev/char-fe.h"
@@ -3089,6 +3090,51 @@ static void play_dwt_init(MachineState *machine, ARMv7MState *armv7m,
                                         &dwt->mr, 2);
 }
 
+static uint32_t play_rt_gpt1_clock_hz(PlayRTMachine *s)
+{
+    uint32_t source = (s->gpt1_cr >> 6) & 7u;
+    if (source == 5u) {
+        return (s->gpt1_cr & (1u << 10)) ? 24000000u : 0u;
+    }
+    if (source != 1u) {
+        return 0u;
+    }
+    uint32_t cbcdr = s->ccm_regs[0x14 / 4];
+    uint32_t cbcmr = s->ccm_regs[0x18 / 4];
+    uint32_t pll2 = 24000000u *
+                    ((s->analog_regs[0x30 / 16] & 1u) ? 22u : 20u);
+    uint32_t periph;
+    if (cbcdr & (1u << 25)) {
+        switch ((cbcmr >> 12) & 3u) {
+        case 0u: periph = 24000000u *
+            ((s->analog_regs[0x10 / 16] & 1u) ? 22u : 20u); break;
+        case 1u: periph = 24000000u; break;
+        case 2u: periph = pll2; break;
+        default: return 0u;
+        }
+        periph /= ((cbcdr >> 27) & 7u) + 1u;
+    } else {
+        switch ((cbcmr >> 18) & 3u) {
+        case 0u: periph = pll2; break;
+        case 1u:
+        case 2u: {
+            uint32_t pfd = s->analog_regs[0x100 / 16];
+            uint32_t frac = ((cbcmr >> 18) & 3u) == 1u ?
+                            ((pfd >> 16) & 0x3fu) : (pfd & 0x3fu);
+            if (frac == 0u) return 0u;
+            periph = (uint32_t)((uint64_t)pll2 * 18u / frac);
+            break;
+        }
+        default:
+            periph = 12000000u * (s->analog_regs[0] & 0x7fu) /
+                     ((s->ccm_regs[0x10 / 4] & 7u) + 1u);
+            break;
+        }
+    }
+    return periph / (((cbcdr >> 10) & 7u) + 1u) /
+           (((cbcdr >> 8) & 3u) + 1u);
+}
+
 static uint32_t play_rt_gpt1_count(PlayRTMachine *s)
 {
     if (!(s->gpt1_cr & 1u)) {
@@ -3096,8 +3142,9 @@ static uint32_t play_rt_gpt1_count(PlayRTMachine *s)
     }
     int64_t elapsed = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) -
                       s->gpt1_base_ns;
-    uint64_t ticks = (uint64_t)(elapsed < 0 ? 0 : elapsed) * 24u /
-                     (1000u * (1u + (s->gpt1_pr & 0xfffu)));
+    uint32_t hz = play_rt_gpt1_clock_hz(s);
+    uint64_t ticks = muldiv64((uint64_t)(elapsed < 0 ? 0 : elapsed) / 1000u,
+                              hz, 1000000u * (1u + (s->gpt1_pr & 0xfffu)));
     return s->gpt1_base_count + (uint32_t)ticks;
 }
 

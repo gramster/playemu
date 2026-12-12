@@ -3753,6 +3753,11 @@ static const MemoryRegionOps play_rt_gpio1_ops = {
 static uint64_t play_rt_gpio2_read(void *opaque, hwaddr offset, unsigned size)
 {
     PlayRTMachine *s = opaque;
+    if (offset == 0x08) { /* PSR: driven outputs read back at the pad. */
+        uint32_t outputs = s->gpio2_regs[1]; /* GDIR */
+        return (s->gpio2_regs[2] & ~outputs) |
+               (s->gpio2_regs[0] & outputs);
+    }
     return s->gpio2_regs[offset >> 2];
 }
 

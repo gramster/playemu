@@ -34,7 +34,7 @@ On macOS, the window opens at the largest whole-number scale that fits the visib
 
 - Click a pad or button to press it. Release the mouse button to release it. Right-click toggles a hold, and Escape clears latched controls.
 - Number keys `1` through `0` press the first ten pads. Keyboard Shift operates the faceplate Shift button. Pad presses use a fixed velocity input of 128.
-- Scroll over a knob to turn it. Click its center to touch it, or drag up/down or left/right to turn it. The left and right edges also step the knob.
+- Scroll over a knob to turn it. Click its center to touch it, or drag up/down or left/right to turn it. The drag follows its initial axis. The left and right edges also step the knob. macOS trackpad momentum does not turn the knobs.
 - Click the center of the large screen encoder to push it. Scroll over it, use either edge, or drag to turn it.
 
 When launching from another directory, set `PLAY_SYNTH_SKIN_PATH` to the absolute path of `skin/synth-faceplate.rgb.zlib`. The artwork is an included asset. If you change the layout, regenerate it on macOS with `swift -module-cache-path .build/swift-cache skin/build_synth_art.swift | python3 skin/pack_synth_art.py`.
@@ -45,7 +45,7 @@ When launching from another directory, set `PLAY_SYNTH_SKIN_PATH` to the absolut
 python3 tests/synth/trace-boot.py .build/firmware/synth.bin .build/synth-card.img
 ```
 
-The test checks that the stock firmware reached the main loop and read both transitions of an emulated pad. It writes the final display snapshot, a faceplate screenshot, and a 44.1 kHz stereo WAV under `.build/synth-boot-*/`, and checks that quiet idle output is followed by audible PCM after the press.
+The test checks stock firmware boot, pad presses and releases, the screen encoder position, and the ADC samples during a parameter knob drag. It writes the final display snapshot, a faceplate screenshot, and a 44.1 kHz stereo WAV under `.build/synth-boot-*/`, and checks that quiet idle output is followed by audible PCM after the press.
 
 The hardware probe exercises GPT1 compare, the GPIO2 ready interrupt, LPSPI4 pad packets, and one RGB write independently of the stock image. It requires `arm-none-eabi-gcc` and `arm-none-eabi-objcopy`.
 

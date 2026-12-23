@@ -462,6 +462,11 @@ typedef struct SynthPanel {
     uint64_t keyboard_pads;
     uint64_t latched_pads;
     QEMUTimer *touch_timer;
+    QEMUTimer *knob_timer;
+    int pending_knob;
+    int pending_steps;
+    bool horizontal_drag;
+    bool drag_axis_selected;
     bool ready;
 } SynthPanel;
 
@@ -4227,17 +4232,51 @@ static void synth_input_set_knob_phase(PlayRTMachine *s, unsigned knob,
     s->synth_panel.knob_adc[knob][1] = lround(2047.5 + 1850 * sin(angle));
 }
 
-static void synth_input_rotate(PlayRTMachine *s, int knob, int direction)
+static void synth_input_step_knob(void *opaque)
 {
-    if (knob < 0) {
-        play_rt_rotate(s, knob, direction);
+    PlayRTMachine *s = opaque;
+    SynthPanel *panel = &s->synth_panel;
+    int knob = panel->pending_knob;
+
+    if (!panel->pending_steps) {
         return;
     }
+    int direction = panel->pending_steps > 0 ? 1 : -1;
+    panel->pending_steps -= direction;
     synth_input_touch(s, knob);
     synth_input_set_knob_phase(s, knob, s->knob_phase[knob] + direction * 4);
     s->last_knob = knob;
     s->knob_sample_logs = 0;
-    play_skin_rotary(play_skin, knob, direction, s->gesture_active);
+    play_skin_rotary(play_skin, knob, direction,
+                     s->gesture_active && s->gesture_knob == knob);
+
+    /* Give the ADC scan a chance to see each angle. A whole drag applied
+     * in one batch can wrap past half a turn and read as a reversal. */
+    timer_mod(panel->knob_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 12);
+}
+
+static void synth_input_rotate(PlayRTMachine *s, int knob, int steps)
+{
+    SynthPanel *panel = &s->synth_panel;
+
+    if (knob < 0) {
+        int direction = steps > 0 ? 1 : -1;
+
+        for (int i = 0; i < abs(steps); i++) {
+            play_rt_rotate(s, knob, direction);
+        }
+        return;
+    }
+    /* Only the selected knob can be touched. Drop any queued motion
+     * from the previous knob when the user moves to another control. */
+    if (panel->pending_knob != knob) {
+        panel->pending_knob = knob;
+        panel->pending_steps = 0;
+    }
+    panel->pending_steps = CLAMP(panel->pending_steps + steps, -32, 32);
+    if (!timer_pending(panel->knob_timer)) {
+        synth_input_step_knob(s);
+    }
 }
 
 static void synth_input_key(PlayRTMachine *s, InputKeyEvent *event)
@@ -4278,19 +4317,29 @@ static void synth_input_motion(PlayRTMachine *s, InputMoveEvent *move)
     } else {
         s->pointer_y = value;
     }
-    if (s->gesture_active) {
-        if (s->gesture_knob >= 0) {
-            synth_input_touch(s, s->gesture_knob);
+}
+
+static void synth_input_drag(PlayRTMachine *s)
+{
+    SynthPanel *panel = &s->synth_panel;
+
+    if (!s->gesture_active) {
+        return;
+    }
+    int vertical = s->gesture_y - s->pointer_y;
+    int horizontal = s->pointer_x - s->gesture_x;
+    if (!panel->drag_axis_selected) {
+        if (MAX(abs(horizontal), abs(vertical)) < 12) {
+            return;
         }
-        int vertical = s->gesture_y - s->pointer_y;
-        int sideways = s->pointer_x - s->gesture_x;
-        int delta = abs(vertical) >= abs(sideways) ? vertical : sideways;
-        int steps = delta / 12 - s->gesture_steps;
-        for (unsigned i = 0; i < MIN(16, abs(steps)); i++) {
-            int direction = steps > 0 ? 1 : -1;
-            synth_input_rotate(s, s->gesture_knob, direction);
-            s->gesture_steps += direction;
-        }
+        panel->horizontal_drag = abs(horizontal) > abs(vertical);
+        panel->drag_axis_selected = true;
+    }
+    int target = (panel->horizontal_drag ? horizontal : vertical) / 12;
+    int steps = target - s->gesture_steps;
+    if (steps) {
+        synth_input_rotate(s, s->gesture_knob, steps);
+        s->gesture_steps = target;
     }
 }
 
@@ -4342,6 +4391,7 @@ static void synth_input_button(PlayRTMachine *s, InputBtnEvent *event)
             synth_input_refresh_button(s, released);
         }
         if (s->gesture_active) {
+            synth_input_drag(s);
             s->gesture_active = false;
             play_skin_rotary_release(play_skin);
         }
@@ -4353,6 +4403,10 @@ static void synth_input_button(PlayRTMachine *s, InputBtnEvent *event)
         s->gesture_active = true;
         s->gesture_knob = knob;
         s->gesture_steps = 0;
+        panel->drag_axis_selected = false;
+        if (panel->pending_knob != knob) {
+            panel->pending_steps = 0;
+        }
         s->gesture_x = x;
         s->gesture_y = y;
         if (knob >= 0 && abs(x - center) < 8) {
@@ -4553,11 +4607,21 @@ static void play_rt_input_event(DeviceState *dev, QemuConsole *src,
     }
 }
 
+static void play_rt_input_sync(DeviceState *dev)
+{
+    PlayRTMachine *s = (PlayRTMachine *)OBJECT(dev)->parent;
+
+    if (s->synth_panel.ready_timer) {
+        synth_input_drag(s);
+    }
+}
+
 static const QemuInputHandler play_rt_input_handler = {
     .name = "Play RT keypad",
     .mask = INPUT_EVENT_MASK_KEY | INPUT_EVENT_MASK_ABS |
             INPUT_EVENT_MASK_BTN,
     .event = play_rt_input_event,
+    .sync = play_rt_input_sync,
 };
 
 /* USB1 is a ChipIdea device controller on the RT boards. These registers
@@ -5020,6 +5084,8 @@ static void play_rt_common_init(MachineState *machine, hwaddr image_base)
         memset(panel->boot.flash, 0xff, sizeof(panel->boot.flash));
         panel->boot.flash_status = 0x80;
         panel->spi.transfer = synth_panel_transfer;
+        panel->knob_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL,
+                                         synth_input_step_knob, s);
         panel->touch_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL,
                                           synth_input_release_touch, s);
         s->i2c[0].touch_present = s->i2c[1].touch_present = true;
@@ -5154,6 +5220,7 @@ static void play_rt_finalize(Object *obj)
     timer_free(s->led_dma_timer);
     timer_free(s->usb1_host_timer);
     timer_free(s->synth_panel.ready_timer);
+    timer_free(s->synth_panel.knob_timer);
     timer_free(s->synth_panel.touch_timer);
     timer_free(s->gpt1_compare_timer);
     timer_free(s->lpspi3.eve_swap_timer);

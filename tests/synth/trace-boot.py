@@ -47,8 +47,31 @@ def pointer(proc, geometry, x, y, event="left", down=True):
         {"type": "abs", "data": {"axis": axis, "value": round(value * 32767 / (extent - 1))}}
         for axis, value, extent in axes
     ]
-    events.append({"type": "btn", "data": {"button": event, "down": down}})
+    if event is not None:
+        events.append({"type": "btn", "data": {"button": event, "down": down}})
     qmp(proc, "input-send-event", events=events)
+
+
+def check_encoder_drag(proc, geometry):
+    x = geometry["ENCODER_X"] + 12
+    y = geometry["ENCODER_Y"]
+
+    def position():
+        return int(monitor(proc, "xp /1hx 0x403c8010").split()[-1], 16)
+
+    start = position()
+    pointer(proc, geometry, x, y)
+    pointer(proc, geometry, x - 10, y - 25, event=None)
+    # Once the gesture selects vertical, crossing the diagonal must not
+    # reverse the turn. Apply the final coordinates on mouse-up as well.
+    pointer(proc, geometry, x - 50, y - 25, event=None)
+    pointer(proc, geometry, x - 52, y - 37, down=False)
+    if (position() - start) & 0xffff != 16:
+        raise RuntimeError("expected four clockwise screen encoder steps")
+
+    pointer(proc, geometry, x - 12, y, event="wheel-down")
+    if (position() - start) & 0xffff != 12:
+        raise RuntimeError("screen encoder failed to reverse on scroll")
 
 
 def check_audio(path, idle_end, pad_end):
@@ -143,9 +166,12 @@ def main():
                 pointer(proc, geometry, last_x, last_y)
                 time.sleep(0.15)
                 pointer(proc, geometry, last_x, last_y, down=False)
-                pointer(proc, geometry, geometry["KNOB_X"] + 2 * geometry["KNOB_STEP_X"],
-                        geometry["KNOB_Y"], event="wheel-up")
+                knob_x = geometry["KNOB_X"] + 2 * geometry["KNOB_STEP_X"]
+                knob_y = geometry["KNOB_Y"]
+                pointer(proc, geometry, knob_x, knob_y)
+                pointer(proc, geometry, knob_x, knob_y - 72, down=False)
                 time.sleep(0.25)
+                check_encoder_drag(proc, geometry)
                 pointer(proc, geometry, geometry["ENCODER_X"], geometry["ENCODER_Y"],
                         event="wheel-up")
                 time.sleep(0.25)
@@ -159,7 +185,10 @@ def main():
                            "active button channel 2, mux code 4"):
                 if marker not in events:
                     raise RuntimeError(f"missing panel input {marker!r}")
-            print("Verified live mouse pads, parameter knob, encoder, Filter button, and faceplate.")
+            samples = set(re.findall(r"play-rt.adc1: knob 2 axis 0 raw (\d+)", events))
+            if len(samples) < 4:
+                raise RuntimeError("the ADC scan missed the intermediate knob angles")
+            print("Verified pads, paced parameter drag, screen encoder direction, Filter button, and faceplate.")
             qmp(proc, "quit")
         finally:
             if proc.poll() is None:

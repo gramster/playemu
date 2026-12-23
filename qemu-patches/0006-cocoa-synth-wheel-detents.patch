@@ -1,0 +1,73 @@
+diff --git a/ui/cocoa.m b/ui/cocoa.m
+--- a/ui/cocoa.m
++++ b/ui/cocoa.m
+@@ -324,2 +324,3 @@
+     bool mouseOn;
++    CGFloat synthScrollRemainder;
+ }
+@@ -331,2 +332,3 @@
+ - (void) queuePanelPosition:(NSEvent *)event;
++- (bool) handleSynthScroll:(NSEvent *)event;
+ - (NSSize) snapSynthWindowFrame:(NSSize)frame;
+@@ -1119,9 +1121,3 @@
+             if (cocoa_synth_panel) {
+-                NSPoint p = [self convertPoint:[event locationInWindow]
+-                                     fromView:nil];
+-                if ([event window] != [self window] ||
+-                    !NSPointInRect(p, [self bounds])) {
+-                    return false;
+-                }
+-                [self queuePanelPosition:event];
++                return [self handleSynthScroll:event];
+             }
+@@ -1156,2 +1152,50 @@
+     }
++}
++
++- (bool) handleSynthScroll:(NSEvent *)event
++{
++    NSPoint point = [self convertPoint:[event locationInWindow] fromView:nil];
++    if ([event window] != [self window] || !NSPointInRect(point, [self bounds])) {
++        synthScrollRemainder = 0;
++        return false;
++    }
++
++    NSEventPhase phase = [event phase];
++    if (phase == NSEventPhaseBegan || phase == NSEventPhaseMayBegin) {
++        synthScrollRemainder = 0;
++    }
++    if ([event momentumPhase] != NSEventPhaseNone ||
++        phase == NSEventPhaseCancelled || phase == NSEventPhaseEnded) {
++        synthScrollRemainder = 0;
++        return true;
++    }
++
++    CGFloat delta = [event scrollingDeltaY];
++    if (delta == 0) {
++        return true;
++    }
++
++    int steps = delta > 0 ? 1 : -1;
++    if ([event hasPreciseScrollingDeltas]) {
++        const CGFloat pointsPerStep = 12;
++        if (delta * synthScrollRemainder < 0) {
++            synthScrollRemainder = 0;
++        }
++        synthScrollRemainder += delta;
++        steps = CLAMP((int)(synthScrollRemainder / pointsPerStep), -4, 4);
++        synthScrollRemainder = fmod(synthScrollRemainder, pointsPerStep);
++    }
++    if (steps == 0) {
++        return true;
++    }
++
++    InputButton button = steps > 0 ? INPUT_BUTTON_WHEEL_UP :
++                                     INPUT_BUTTON_WHEEL_DOWN;
++    [self queuePanelPosition:event];
++    for (int i = 0; i < abs(steps); i++) {
++        qemu_input_queue_btn(dcl.con, button, true);
++        qemu_input_queue_btn(dcl.con, button, false);
++    }
++    qemu_input_event_sync();
++    return true;
+ }

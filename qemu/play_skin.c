@@ -20,6 +20,7 @@
 #define VIEW_H SKIN_H
 #define EVE_W 320
 #define EVE_H 240
+#define EVE_DISPLAY_SCALE 2
 #define SCREEN_X 183
 #define SCREEN_Y 107
 
@@ -385,6 +386,21 @@ static void play_skin_update(void *opaque)
     }
     uint8_t *base = surface_data(surface);
     int stride = surface_stride(surface) / 4;
+    if (!s->background_argb) {
+        uint32_t *dst = (uint32_t *)base;
+        for (int y = 0; y < EVE_H * EVE_DISPLAY_SCALE; y++) {
+            for (int x = 0; x < EVE_W * EVE_DISPLAY_SCALE; x++) {
+                const uint8_t *pixel = &s->screen[
+                    ((y / EVE_DISPLAY_SCALE) * EVE_W + x / EVE_DISPLAY_SCALE) * 3];
+                dst[y * stride + x] = 0xff000000u |
+                    (uint32_t)pixel[0] << 16 | (uint32_t)pixel[1] << 8 | pixel[2];
+            }
+        }
+        s->dirty = false;
+        dpy_gfx_update(s->con, 0, 0, EVE_W * EVE_DISPLAY_SCALE,
+                       EVE_H * EVE_DISPLAY_SCALE);
+        return;
+    }
     for (int y = 0; y < VIEW_H; y++) {
         memcpy((uint32_t *)base + y * stride,
                s->background_argb + y * SKIN_W, SKIN_W * sizeof(uint32_t));
@@ -480,10 +496,11 @@ PlaySkin *play_skin_new(DeviceState *owner, const char *path,
     g_autofree char *compressed = NULL;
     gsize size = 0;
     g_autoptr(GError) error = NULL;
-    if (!g_file_get_contents(path, &compressed, &size, &error) || size < 16 ||
-        memcmp(compressed, "PSKIN001", 8) ||
-        play_skin_word((uint8_t *)compressed + 8) != SKIN_W ||
-        play_skin_word((uint8_t *)compressed + 12) != SKIN_H) {
+    if (path &&
+        (!g_file_get_contents(path, &compressed, &size, &error) || size < 16 ||
+         memcmp(compressed, "PSKIN001", 8) ||
+         play_skin_word((uint8_t *)compressed + 8) != SKIN_W ||
+         play_skin_word((uint8_t *)compressed + 12) != SKIN_H)) {
         error_report("Play skin: invalid faceplate %s: %s", path,
                      error ? error->message : "bad header");
         return NULL;
@@ -508,8 +525,15 @@ PlaySkin *play_skin_new(DeviceState *owner, const char *path,
     for (unsigned i = 0; i < 256; ++i) {
         s->display_lut[i] = (uint8_t)lround(pow(i / 255.0, gamma) * 255.0);
     }
-    s->background = g_malloc(SKIN_W * SKIN_H * 3);
     s->ram_g = g_malloc0(1 * MiB);
+    if (!path) {
+        s->con = graphic_console_init(owner, 0, &play_skin_ops, s);
+        qemu_console_resize(s->con, EVE_W * EVE_DISPLAY_SCALE,
+                            EVE_H * EVE_DISPLAY_SCALE);
+        s->dirty = true;
+        return s;
+    }
+    s->background = g_malloc(SKIN_W * SKIN_H * 3);
     uLongf pixels = SKIN_W * SKIN_H * 3;
     if (uncompress(s->background, &pixels, (Bytef *)compressed + 16,
                    size - 16) != Z_OK || pixels != SKIN_W * SKIN_H * 3) {

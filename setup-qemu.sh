@@ -26,13 +26,13 @@ fi
 [[ "$(realpath "$model")" == "$here/qemu/play_ce.c" ]] || {
     echo 'QEMU model link points elsewhere' >&2; exit 1;
 }
-for file in play_skin.c play_skin.h; do
+for file in play_skin.c play_skin.h synth-panel-boot.inc; do
     link="$dest/hw/arm/$file"
     if [[ ! -e "$link" ]]; then
         ln -s "../../../qemu/$file" "$link"
     fi
     [[ "$(realpath "$link")" == "$here/qemu/$file" ]] || {
-        echo "QEMU skin link points elsewhere: $link" >&2; exit 1;
+        echo "QEMU support file link points elsewhere: $link" >&2; exit 1;
     }
 done
 

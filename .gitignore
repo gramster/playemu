@@ -8,6 +8,7 @@
 __pycache__/
 *.pyc
 *.ppf
+*.psf
 *.ptf
 *.bin
 *.elf

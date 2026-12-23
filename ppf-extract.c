@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
- * Extract Play K66, RT and Play+ firmware from owner-supplied Intel HEX PPF.
+ * Extract Play and Synth firmware from owner-supplied Intel HEX updates.
  * The firmware is never embedded in the emulator or its source repository.
  */
 #include <errno.h>
@@ -32,6 +32,7 @@ static const char *name_for(uint32_t base)
     case 0x00000000: return "play-k66";
     case 0x60020000: return "play-rt";
     case 0x60030000: return "play-plus";
+    case 0x60040000: return "synth";
     default: return NULL;
     }
 }
@@ -44,7 +45,7 @@ static void save_image(const char *out_dir, uint8_t *image,
     uint32_t reset;
     FILE *out;
     if (!name || length < 8) {
-        fprintf(stderr, "Unsupported Play image at 0x%08x\n", base);
+        fprintf(stderr, "Unsupported firmware image at 0x%08x\n", base);
         exit(1);
     }
     reset = le32(image + 4);
@@ -75,7 +76,7 @@ int main(int argc, char **argv)
     size_t length = 0;
     unsigned streams = 0, line_number = 0;
     if (argc != 3) {
-        fprintf(stderr, "Usage: %s owner-firmware.ppf output-directory\n", argv[0]);
+        fprintf(stderr, "Usage: %s owner-firmware.ppf-or-psf output-directory\n", argv[0]);
         return 2;
     }
     input = fopen(argv[1], "rb");
@@ -165,7 +166,7 @@ int main(int argc, char **argv)
         }
     }
     if (ferror(input) || base != UINT32_MAX || !streams) {
-        fprintf(stderr, "Incomplete firmware PPF\n");
+        fprintf(stderr, "Incomplete firmware Intel HEX stream\n");
         return 1;
     }
     fclose(input);

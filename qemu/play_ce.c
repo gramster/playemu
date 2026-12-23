@@ -412,6 +412,11 @@ typedef struct PlayRTADC {
     uint32_t regs[24];
 } PlayRTADC;
 
+#define SYNTH_PAD_COUNT 60
+#define SYNTH_PANEL_READY (1u << 8)
+#define SYNTH_PANEL_RESET (1u << 11)
+#define SYNTH_PANEL_IRQ 82
+
 typedef struct PlayRTLPSPI {
     MemoryRegion mr;
     uint32_t regs[32];
@@ -429,7 +434,23 @@ typedef struct PlayRTLPSPI {
     unsigned eve_cmd_updates;
     uint16_t eve_cmd_read;
     uint16_t eve_dl_offset;
+    uint8_t (*transfer)(struct PlayRTLPSPI *spi, uint8_t byte);
 } PlayRTLPSPI;
+
+#include "synth-panel-boot.inc"
+
+typedef struct SynthPanel {
+    SynthPanelBoot boot;
+    PlayRTLPSPI spi;
+    QEMUTimer *ready_timer;
+    uint8_t pads[SYNTH_PAD_COUNT];
+    uint8_t snapshot[SYNTH_PAD_COUNT];
+    uint8_t leds[SYNTH_PAD_COUNT][3];
+    uint8_t command;
+    unsigned position;
+    uint8_t led_request[4];
+    bool ready;
+} SynthPanel;
 
 typedef struct PlayRTMachine {
     MachineState parent;
@@ -476,6 +497,10 @@ typedef struct PlayRTMachine {
     MemoryRegion gpt1;
     uint32_t gpt1_cr;
     uint32_t gpt1_pr;
+    uint32_t gpt1_sr;
+    uint32_t gpt1_ir;
+    uint32_t gpt1_ocr1;
+    QEMUTimer *gpt1_compare_timer;
     uint32_t gpt1_base_count;
     int64_t gpt1_base_ns;
     PlayRTI2CBus i2c[2];
@@ -486,6 +511,7 @@ typedef struct PlayRTMachine {
     uint32_t enc1_snapshot;
     unsigned enc1_sample_logs;
     PlayRTLPSPI lpspi3;
+    SynthPanel synth_panel;
     MemoryRegion dma;
     uint8_t dma_regs[0x1400];
     QEMUTimer *audio_dma_timer;
@@ -528,6 +554,8 @@ typedef struct PlayRTMachine {
 #define TYPE_PLAY_K66_MACHINE MACHINE_TYPE_NAME("play-k66")
 OBJECT_DECLARE_SIMPLE_TYPE(PlayK66Machine, PLAY_K66_MACHINE)
 #define TYPE_PLAY_RT_MACHINE MACHINE_TYPE_NAME("play-rt")
+#define TYPE_SYNTH_MACHINE MACHINE_TYPE_NAME("synth")
+#define SYNTH_IMAGE_BASE 0x60040000u
 #define TYPE_PLAY_PLUS_MACHINE MACHINE_TYPE_NAME("play-plus")
 
 static void play_ram(MemoryRegion *region, const char *name,
@@ -873,7 +901,7 @@ static void play_audio_open(MachineState *machine, AudioBackend **backend,
     }
 }
 
-static void play_audio_emit(PlayAudioQueue *queue, hwaddr source)
+static void play_audio_emit(PlayAudioQueue *queue, hwaddr source, bool q31)
 {
     uint8_t pcm[512];
     size_t tail;
@@ -881,7 +909,16 @@ static void play_audio_emit(PlayAudioQueue *queue, hwaddr source)
     if (!queue->voice) {
         return;
     }
-    cpu_physical_memory_read(source, pcm, sizeof(pcm));
+    if (q31) {
+        uint8_t samples[2 * sizeof(pcm)];
+
+        cpu_physical_memory_read(source, samples, sizeof(samples));
+        for (unsigned i = 0; i < sizeof(pcm) / 2; ++i) {
+            stw_le_p(pcm + 2 * i, ldl_le_p(samples + 4 * i) >> 16);
+        }
+    } else {
+        cpu_physical_memory_read(source, pcm, sizeof(pcm));
+    }
     queue->emitted += sizeof(pcm);
     if (getenv("PLAY_AUDIO_TRACE")) {
         int64_t now_us = g_get_monotonic_time();
@@ -1545,7 +1582,7 @@ static void play_k66_audio_tick(void *opaque)
     if (dst != 0x4002f022 || nbytes != 2) {
         return;
     }
-    play_audio_emit(&s->audio_queue, src);
+    play_audio_emit(&s->audio_queue, src, false);
     src += 512;
     if (s->audio_second_half) {
         src += (int32_t)play_k66_dma_reg(s, 0x102c, 4);
@@ -3094,7 +3131,9 @@ static uint32_t play_rt_gpt1_clock_hz(PlayRTMachine *s)
 {
     uint32_t source = (s->gpt1_cr >> 6) & 7u;
     if (source == 5u) {
-        return (s->gpt1_cr & (1u << 10)) ? 24000000u : 0u;
+        uint32_t divider = s->gpt1_compare_timer ?
+                           ((s->gpt1_pr >> 12) & 15u) + 1u : 1u;
+        return (s->gpt1_cr & (1u << 10)) ? 24000000u / divider : 0u;
     }
     if (source == 4u) {
         return 32768u;
@@ -3151,12 +3190,43 @@ static uint32_t play_rt_gpt1_count(PlayRTMachine *s)
     return s->gpt1_base_count + (uint32_t)ticks;
 }
 
+static void synth_gpt1_update_irq(PlayRTMachine *s)
+{
+    qemu_set_irq(qdev_get_gpio_in(DEVICE(&s->armv7m), 100),
+                 !!(s->gpt1_sr & s->gpt1_ir & 1u));
+}
+
+static void synth_gpt1_compare(void *opaque)
+{
+    PlayRTMachine *s = opaque;
+
+    s->gpt1_sr |= 1u;
+    synth_gpt1_update_irq(s);
+}
+
+static void synth_gpt1_schedule(PlayRTMachine *s)
+{
+    timer_del(s->gpt1_compare_timer);
+    uint32_t hz = play_rt_gpt1_clock_hz(s) / (1u + (s->gpt1_pr & 0xfffu));
+    if (!(s->gpt1_cr & 1u) || !(s->gpt1_ir & 1u) || !hz) {
+        return;
+    }
+
+    uint32_t ticks = s->gpt1_ocr1 - play_rt_gpt1_count(s);
+    uint64_t delay = (ticks * 1000000000ull + hz - 1u) / hz;
+    timer_mod_ns(s->gpt1_compare_timer,
+                 qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + delay);
+}
+
 static uint64_t play_rt_gpt1_read(void *opaque, hwaddr offset, unsigned size)
 {
     PlayRTMachine *s = opaque;
     switch (offset) {
     case 0: return s->gpt1_cr;
     case 4: return s->gpt1_pr;
+    case 8: return s->gpt1_sr;
+    case 0xc: return s->gpt1_ir;
+    case 0x10: return s->gpt1_ocr1;
     case 0x24: return play_rt_gpt1_count(s);
     default: return 0;
     }
@@ -3168,6 +3238,11 @@ static void play_rt_gpt1_write(void *opaque, hwaddr offset,
     PlayRTMachine *s = opaque;
     if (offset == 0) {
         uint32_t old_count = play_rt_gpt1_count(s);
+        if (s->gpt1_compare_timer && (value & 0x8000)) {
+            s->gpt1_pr = s->gpt1_sr = s->gpt1_ir = 0;
+            s->gpt1_ocr1 = UINT32_MAX;
+            value = 0;
+        }
         s->gpt1_cr = value;
         s->gpt1_base_count = value & 1u ? old_count : 0u;
         s->gpt1_base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
@@ -3175,6 +3250,16 @@ static void play_rt_gpt1_write(void *opaque, hwaddr offset,
         s->gpt1_base_count = play_rt_gpt1_count(s);
         s->gpt1_base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
         s->gpt1_pr = value;
+    } else if (s->gpt1_compare_timer) {
+        switch (offset) {
+        case 8: s->gpt1_sr &= ~value; break; /* SR is W1C. */
+        case 0xc: s->gpt1_ir = value & 1u; break;
+        case 0x10: s->gpt1_ocr1 = value; break;
+        }
+    }
+    if (s->gpt1_compare_timer) {
+        synth_gpt1_update_irq(s);
+        synth_gpt1_schedule(s);
     }
 }
 
@@ -3492,6 +3577,56 @@ static uint8_t play_rt_eve_transfer(PlayRTLPSPI *spi, uint8_t byte)
     return 0;
 }
 
+/* Each byte is an individual PCS3 transfer. The panel command position
+ * therefore persists across chip-select assertions. */
+static uint8_t synth_panel_transfer(PlayRTLPSPI *spi, uint8_t byte)
+{
+    SynthPanel *panel = container_of(spi, SynthPanel, spi);
+
+    if (!panel->ready || extract32(spi->regs[0x60 / 4], 24, 2) != 3) {
+        return 0;
+    }
+    if (panel->command == 0) {
+        if (byte == 1 || byte == 2) {
+            panel->command = byte;
+            panel->position = 0;
+            if (byte == 2) {
+                memcpy(panel->snapshot, panel->pads, sizeof(panel->pads));
+            }
+        }
+        return 0;
+    }
+    if (panel->command == 2) {
+        unsigned pos = panel->position++;
+
+        if (pos == 0) {
+            return 0xab;
+        }
+        if (pos == 1) {
+            return SYNTH_PAD_COUNT;
+        }
+        if (pos == SYNTH_PAD_COUNT + 1) {
+            panel->command = 0;
+            qemu_log_mask(LOG_UNIMP, "synth.panel: returned 60 pad states\n");
+        }
+        return panel->snapshot[pos - 2];
+    }
+
+    panel->led_request[panel->position++] = byte;
+    if (panel->position == sizeof(panel->led_request)) {
+        unsigned index = panel->led_request[0];
+
+        panel->command = 0;
+        if (index < SYNTH_PAD_COUNT) {
+            memcpy(panel->leds[index], panel->led_request + 1, 3);
+            qemu_log_mask(LOG_UNIMP, "synth.panel: LED %u = %02x %02x %02x\n",
+                          index, panel->leds[index][0], panel->leds[index][1],
+                          panel->leds[index][2]);
+        }
+    }
+    return 0;
+}
+
 static uint64_t play_rt_lpspi_read(void *opaque, hwaddr offset,
                                    unsigned size)
 {
@@ -3527,14 +3662,14 @@ static void play_rt_lpspi_write(void *opaque, hwaddr offset,
         spi->rx_head = spi->rx_count = 0;
     }
     if (offset == 0x64 && spi->rx_count < 32) {
-        if (spi->log_count++ < 128) {
+        if (spi->eve_mem && spi->log_count++ < 128) {
             qemu_log_mask(LOG_UNIMP,
                           "play-rt.lpspi3: CS=%u byte=%u TDR=0x%08x TCR=0x%08x\n",
                           spi->cs_active, spi->transaction_byte,
                           (unsigned)value, spi->regs[0x60 >> 2]);
         }
         spi->rx[(spi->rx_head + spi->rx_count) & 31] =
-            play_rt_eve_transfer(spi, value);
+            spi->transfer(spi, value);
         spi->rx_count++;
     }
 }
@@ -3573,11 +3708,13 @@ static void play_rt_audio_dma_complete(void *opaque)
     uint32_t nbytes = play_rt_dma_reg(s, 0x1008, 4);
     uint16_t count = play_rt_dma_reg(s, 0x101e, 2);
 
+    bool q31 = s->synth_panel.ready_timer != NULL;
+
     if (!(play_rt_dma_reg(s, 0xc, 4) & 1) ||
-        dest != 0x40384020 || nbytes != 32 || count != 32) {
+        dest != 0x40384020 || nbytes != (q31 ? 64 : 32) || count != 32) {
         return;
     }
-    play_audio_emit(&s->audio_queue, source);
+    play_audio_emit(&s->audio_queue, source, q31);
     if (s->audio_second_half) {
         uint32_t next = play_rt_dma_reg(s, 0x1018, 4);
         uint8_t descriptor[0x20];
@@ -3585,7 +3722,7 @@ static void play_rt_audio_dma_complete(void *opaque)
         cpu_physical_memory_read(next, descriptor, sizeof(descriptor));
         memcpy(s->dma_regs + 0x1000, descriptor, sizeof(descriptor));
     } else {
-        play_rt_dma_set(s, 0x1000, source + 512, 4);
+        play_rt_dma_set(s, 0x1000, source + (q31 ? 1024 : 512), 4);
         play_rt_dma_set(s, 0x1016, 16, 2);
     }
     s->audio_second_half = !s->audio_second_half;
@@ -3760,13 +3897,45 @@ static uint64_t play_rt_gpio2_read(void *opaque, hwaddr offset, unsigned size)
         return (s->gpio2_regs[2] & ~outputs) |
                (s->gpio2_regs[0] & outputs);
     }
-    return s->gpio2_regs[offset >> 2];
+    uint32_t value = s->gpio2_regs[offset >> 2];
+    if (offset == 0 && s->synth_panel.ready_timer &&
+        !(s->gpio2_regs[1] & SYNTH_SWDIO)) {
+        value &= ~SYNTH_SWDIO;
+        if (s->synth_panel.boot.input_bit) {
+            value |= SYNTH_SWDIO;
+        }
+    }
+    return value;
+}
+
+static void synth_panel_update_irq(PlayRTMachine *s)
+{
+    qemu_set_irq(qdev_get_gpio_in(DEVICE(&s->armv7m), SYNTH_PANEL_IRQ),
+                 !!(s->gpio2_regs[5] & s->gpio2_regs[6] & SYNTH_PANEL_READY));
+}
+
+static void synth_panel_signal(PlayRTMachine *s)
+{
+    s->gpio2_regs[6] |= SYNTH_PANEL_READY;
+    synth_panel_update_irq(s);
+}
+
+static void synth_panel_power_on(void *opaque)
+{
+    PlayRTMachine *s = opaque;
+
+    s->synth_panel.ready = true;
+    qemu_log_mask(LOG_UNIMP, "synth.panel: ready after reset\n");
+    synth_panel_signal(s);
 }
 
 static void play_rt_gpio2_write(void *opaque, hwaddr offset,
                                 uint64_t value, unsigned size)
 {
     PlayRTMachine *s = opaque;
+    SynthPanel *panel = &s->synth_panel;
+    uint32_t old_dr = s->gpio2_regs[0];
+    uint32_t old_gdir = s->gpio2_regs[1];
 
     switch (offset) {
     case 0x00: s->gpio2_regs[0] = value; break;
@@ -3775,6 +3944,33 @@ static void play_rt_gpio2_write(void *opaque, hwaddr offset,
     case 0x88: s->gpio2_regs[0] &= ~value; break;
     case 0x8c: s->gpio2_regs[0] ^= value; break;
     default: s->gpio2_regs[offset >> 2] = value; break;
+    }
+    if (!panel->ready_timer) {
+        return;
+    }
+    uint32_t dr = s->gpio2_regs[0];
+    uint32_t gdir = s->gpio2_regs[1];
+    if ((old_gdir ^ gdir) & SYNTH_SWDIO) {
+        synth_boot_turnaround(&panel->boot, !(gdir & SYNTH_SWDIO));
+    }
+    if ((gdir & SYNTH_SWCLK) && !(old_dr & SYNTH_SWCLK) &&
+        (dr & SYNTH_SWCLK)) {
+        synth_boot_clock(&panel->boot, !(gdir & SYNTH_SWDIO), dr & SYNTH_SWDIO);
+    }
+    if ((old_dr ^ dr) & SYNTH_PANEL_RESET) {
+        if (s->gpio2_regs[0] & SYNTH_PANEL_RESET) {
+            timer_mod(panel->ready_timer,
+                      qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1);
+        } else {
+            timer_del(panel->ready_timer);
+            panel->ready = false;
+            panel->command = 0;
+            memset(panel->leds, 0, sizeof(panel->leds));
+            s->gpio2_regs[6] &= ~SYNTH_PANEL_READY;
+            synth_panel_update_irq(s);
+        }
+    } else if (offset == 0x14 || offset == 0x18) {
+        synth_panel_update_irq(s);
     }
 }
 
@@ -3858,6 +4054,29 @@ static void play_rt_input_event(DeviceState *dev, QemuConsole *src,
                                 InputEvent *event)
 {
     PlayRTMachine *s = (PlayRTMachine *)OBJECT(dev)->parent;
+
+    if (s->synth_panel.ready_timer) {
+        if (event->type == INPUT_EVENT_KIND_KEY) {
+            InputKeyEvent *key = event->u.key.data;
+            int qcode = qemu_input_key_value_to_qcode(key->key);
+
+            /* The number row maps to the first ten pads for headless and
+             * keyboard testing. */
+            if (qcode >= Q_KEY_CODE_1 && qcode <= Q_KEY_CODE_0) {
+                unsigned index = qcode - Q_KEY_CODE_1;
+                uint8_t value = key->down ? 128 : 0;
+                SynthPanel *panel = &s->synth_panel;
+
+                if (panel->pads[index] != value) {
+                    panel->pads[index] = value;
+                    if (panel->ready) {
+                        synth_panel_signal(s);
+                    }
+                }
+            }
+        }
+        return;
+    }
 
     if (event->type == INPUT_EVENT_KIND_KEY) {
         InputKeyEvent *key = event->u.key.data;
@@ -4346,6 +4565,7 @@ static void play_rt_common_init(MachineState *machine, hwaddr image_base)
 
     s->i2c[0].codec_regs[0] = 0xa011; /* SGTL5000 CHIP_ID, revision 0x11. */
     s->gpio1_regs[0] = 1u << 28; /* FT81x chip select idles high. */
+    s->lpspi3.transfer = play_rt_eve_transfer;
     s->lpspi3.eve_mem = g_malloc0(4 * MiB);
     s->lpspi3.eve_mem[0x302000] = 0x7c; /* FT81x REG_ID. */
     s->lpspi3.eve_mem[0x302574] = 0xfc; /* REG_CMDB_SPACE = 4092. */
@@ -4432,6 +4652,11 @@ static void play_rt_common_init(MachineState *machine, hwaddr image_base)
                             0x402c0000,
                             qdev_get_gpio_in(DEVICE(&s->armv7m), 110), false);
     play_dwt_init(machine, &s->armv7m, &s->dwt, 600);
+    if (image_base == SYNTH_IMAGE_BASE) {
+        s->gpt1_compare_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                            synth_gpt1_compare, s);
+        s->gpt1_ocr1 = UINT32_MAX;
+    }
     memory_region_init_io(&s->gpt1, OBJECT(machine), &play_rt_gpt1_ops,
                           s, "play-rt.gpt1", 0x28);
     memory_region_add_subregion_overlap(get_system_memory(), 0x401ec000,
@@ -4458,6 +4683,19 @@ static void play_rt_common_init(MachineState *machine, hwaddr image_base)
                           &s->lpspi3, "play-rt.lpspi3", 0x80);
     memory_region_add_subregion_overlap(get_system_memory(), 0x4039c000,
                                         &s->lpspi3.mr, 1);
+    if (image_base == SYNTH_IMAGE_BASE) {
+        SynthPanel *panel = &s->synth_panel;
+        memset(panel->boot.flash, 0xff, sizeof(panel->boot.flash));
+        panel->boot.flash_status = 0x80;
+        panel->spi.transfer = synth_panel_transfer;
+        panel->ready_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL,
+                                          synth_panel_power_on, s);
+        memory_region_init_io(&panel->spi.mr, OBJECT(machine),
+                              &play_rt_lpspi_ops, &panel->spi,
+                              "synth.lpspi4", 0x80);
+        memory_region_add_subregion_overlap(get_system_memory(), 0x403a0000,
+                                            &panel->spi.mr, 1);
+    }
     memory_region_init_io(&s->enc1, OBJECT(machine), &play_rt_enc1_ops,
                           s, "play-rt.enc1", 0x28);
     memory_region_add_subregion_overlap(get_system_memory(), 0x403c8000,
@@ -4489,11 +4727,13 @@ static void play_rt_common_init(MachineState *machine, hwaddr image_base)
                           "play-rt.usb1", 0x200);
     memory_region_add_subregion_overlap(get_system_memory(), 0x402e0000,
                                         &s->usb1, 1);
-    armv7m_load_kernel(s->armv7m.cpu, machine->kernel_filename,
-                       image_base, 2 * MiB);
+    armv7m_load_kernel(s->armv7m.cpu, machine->kernel_filename, image_base,
+                       image_base == SYNTH_IMAGE_BASE ? 4 * MiB : 2 * MiB);
     s->input_handler = qemu_input_handler_register(core, &play_rt_input_handler);
     qemu_input_handler_activate(s->input_handler);
-    if (getenv("PLAY_SKIN_PATH")) {
+    if (image_base == SYNTH_IMAGE_BASE) {
+        play_skin = play_skin_new(core, NULL, "SYNTH EMULATOR");
+    } else if (getenv("PLAY_SKIN_PATH")) {
         play_skin = play_skin_new(core, getenv("PLAY_SKIN_PATH"),
                                   image_base == 0x60030000u ?
                                   "PLAY+ EMULATOR" : "PLAY RT EMULATOR");
@@ -4508,6 +4748,11 @@ static void play_rt_init(MachineState *machine)
 static void play_plus_init(MachineState *machine)
 {
     play_rt_common_init(machine, 0x60030000);
+}
+
+static void synth_init(MachineState *machine)
+{
+    play_rt_common_init(machine, SYNTH_IMAGE_BASE);
 }
 
 static void play_rt_class_init(ObjectClass *oc, const void *data)
@@ -4530,6 +4775,14 @@ static void play_plus_class_init(ObjectClass *oc, const void *data)
     MachineClass *mc = MACHINE_CLASS(oc);
     mc->desc = "Polyend Play+ RT1062 (minimal peripheral model)";
     mc->init = play_plus_init;
+}
+
+static void synth_class_init(ObjectClass *oc, const void *data)
+{
+    play_rt_class_init(oc, data);
+    MachineClass *mc = MACHINE_CLASS(oc);
+    mc->desc = "Polyend Synth RT1062 (display bring-up)";
+    mc->init = synth_init;
 }
 
 static void play_k66_class_init(ObjectClass *oc, const void *data)
@@ -4556,6 +4809,8 @@ static void play_rt_finalize(Object *obj)
     timer_free(s->audio_dma_timer);
     timer_free(s->led_dma_timer);
     timer_free(s->usb1_host_timer);
+    timer_free(s->synth_panel.ready_timer);
+    timer_free(s->gpt1_compare_timer);
     g_free(s->lpspi3.eve_mem);
 }
 
@@ -4600,11 +4855,21 @@ static const TypeInfo play_plus_machine_info = {
     .interfaces = arm_machine_interfaces,
 };
 
+static const TypeInfo synth_machine_info = {
+    .name = TYPE_SYNTH_MACHINE,
+    .parent = TYPE_MACHINE,
+    .instance_size = sizeof(PlayRTMachine),
+    .instance_finalize = play_rt_finalize,
+    .class_init = synth_class_init,
+    .interfaces = arm_machine_interfaces,
+};
+
 static void play_k66_register(void)
 {
     type_register_static(&play_k66_machine_info);
     type_register_static(&play_rt_machine_info);
     type_register_static(&play_plus_machine_info);
+    type_register_static(&synth_machine_info);
 }
 
 type_init(play_k66_register)

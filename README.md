@@ -33,6 +33,8 @@ CoreMIDI. These results do not validate timing or all hardware behavior. The
 15 knob graphics are still placeholders. See [boot milestones](BOOT_MILESTONES.md)
 for detailed evidence and limitations.
 
+**Experimental Synth support** boots owner-supplied Polyend Synth v2.0.1 firmware with a display window and keyboard pad input. See [Synth setup and audio verification](docs/SYNTH.md).
+
 ## Build from a clean checkout
 
 The checked build uses QEMU 11.0.1, pinned by commit in `setup-qemu.sh`.

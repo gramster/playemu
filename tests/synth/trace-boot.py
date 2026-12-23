@@ -3,7 +3,6 @@
 
 import argparse
 import json
-import math
 import os
 import re
 import struct
@@ -93,34 +92,44 @@ def check_screen_encoder(proc, geometry):
     expect_turn(start, 1)
 
 
-def check_parameter_knob(proc, geometry, trace):
-    center = geometry["KNOB_X"] + 2 * geometry["KNOB_STEP_X"]
+def check_parameter_knob(proc, geometry):
+    knob = 2
+    center = geometry["KNOB_X"] + knob * geometry["KNOB_STEP_X"]
     y = geometry["KNOB_Y"]
 
-    def check_samples(phases, minimum):
-        time.sleep(0.16)
-        samples = set(map(int, re.findall(r"play-rt.adc1: knob 2 axis 0 raw (\d+)", trace.read())))
-        # The emulated ADC starts at phase 1 and moves four phase units per step.
-        expected = [round(2047.5 - 1850 * math.cos(2 * math.pi * phase / 128)) for phase in phases]
-        if expected[-1] not in samples or len(samples.intersection(expected)) < minimum:
-            raise RuntimeError(f"parameter knob samples {sorted(samples)}, expected final {expected[-1]} "
-                               f"and at least {minimum} of {expected}")
+    def read(address, size):
+        return int(monitor(proc, f"xp /1{size}x {address:#x}").split()[-1], 16)
 
-    # Two pixels from the center must work on either half.
-    for direction, phase in [(-1, -3), (1, 1)]:
+    # Synth v2.0.1 stores the decoder's last accepted position here.
+    panel = read(0x20006068, "w")
+    accepted_angle = panel + 0x308 + 0x24 + knob * 2
+    angle = read(accepted_angle, "h")
+
+    def expect_rotation(detents):
+        nonlocal angle
+        expected = (angle + detents * 64) & 0xfff
+        deadline = time.monotonic() + 0.35
+        while True:
+            actual = read(accepted_angle, "h")
+            if actual == expected:
+                angle = expected
+                return
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"firmware angle {actual}, expected {expected} after {detents} detents")
+            time.sleep(0.01)
+
+    # A full turn in both directions crosses every ADC segment and wraps
+    # the decoded angle. Check firmware steps rather than raw ADC changes.
+    for direction in (-1, 1):
         x = center + direction * 2
-        trace.seek(0, os.SEEK_END)
+        for _ in range(64):
+            pointer(proc, geometry, x, y)
+            pointer(proc, geometry, x, y, down=False)
+            expect_rotation(direction)
         pointer(proc, geometry, x, y)
-        pointer(proc, geometry, x, y, down=False)
-        check_samples([phase], minimum=1)
-
-    trace.seek(0, os.SEEK_END)
-    x = center + 2
-    pointer(proc, geometry, x, y)
-    pointer(proc, geometry, x - 56, y, down=False)
-    # Guest scans are asynchronous. Require the final angle and evidence of
-    # pacing without requiring every intermediate ADC conversion.
-    check_samples([5, 9, 13, 17], minimum=3)
+        pointer(proc, geometry, x - direction * 56, y, down=False)
+        expect_rotation(4 * direction)
+    print("Verified a full turn in both directions with uniform firmware encoder steps.")
 
 
 def check_display_updates(proc, geometry, output):
@@ -239,8 +248,8 @@ def main():
                 raise RuntimeError("no display snapshot generated")
             qmp(proc, "screendump", filename=str(output / "faceplate.ppm"))
 
+            check_parameter_knob(proc, geometry)
             with log.open() as trace:
-                check_parameter_knob(proc, geometry, trace)
                 trace.seek(0, os.SEEK_END)
                 # Exercise a pad across the grid, the screen encoder and Filter.
                 # Let the guest scan each button and pad press.

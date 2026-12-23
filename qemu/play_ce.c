@@ -467,7 +467,7 @@ typedef struct SynthPanel {
     uint64_t keyboard_pads;
     uint64_t latched_pads;
     QEMUTimer *touch_timer;
-    QEMUTimer *knob_timer;
+    int64_t next_knob_step_ms;
     int pending_knob;
     int pending_steps;
     bool ready;
@@ -3476,6 +3476,8 @@ static uint64_t play_rt_adc_read(void *opaque, hwaddr offset, unsigned size)
     return adc->regs[offset >> 2];
 }
 
+static void synth_input_step_knob(PlayRTMachine *s, unsigned knob);
+
 static void play_rt_adc_write(void *opaque, hwaddr offset,
                               uint64_t value, unsigned size)
 {
@@ -3490,6 +3492,10 @@ static void play_rt_adc_write(void *opaque, hwaddr offset,
                        (((select >> 17) & 1) << 3);
         unsigned channel = value & 31;
         if (mux < 15 && (channel == 13 || channel == 5)) {
+            if (s->synth_panel.touch_timer && channel == 13 &&
+                (adc->sampled_mux != mux || adc->sampled_axis)) {
+                synth_input_step_knob(s, mux);
+            }
             adc->sampled_mux = mux;
             adc->sampled_axis = channel == 5;
             if (s->synth_panel.touch_timer) {
@@ -4245,36 +4251,72 @@ static void synth_input_touch(PlayRTMachine *s, unsigned knob)
 }
 
 static void synth_input_set_knob_phase(PlayRTMachine *s, unsigned knob,
-                                       unsigned phase)
+                                      unsigned phase)
 {
-    s->knob_phase[knob] = phase & 127;
-    double angle = s->knob_phase[knob] * (2 * G_PI / 128);
+    phase &= 63;
+    s->knob_phase[knob] = phase;
 
-    s->synth_panel.knob_adc[knob][0] = lround(2047.5 - 1850 * cos(angle));
-    s->synth_panel.knob_adc[knob][1] = lround(2047.5 + 1850 * sin(angle));
+    /* Stock decodes the ADC pair in eight linear segments, switching the
+     * measured channel as it nears a rail. Match those segments so each
+     * click produces one 64-unit detent, including across quadrant seams. */
+    unsigned angle = phase * 64 + 32;
+    uint16_t *adc = s->synth_panel.knob_adc[knob];
+    switch (phase / 8) {
+    case 0:
+        adc[0] = 0;
+        adc[1] = 2047 + DIV_ROUND_UP(angle * 2048, 974);
+        break;
+    case 1:
+        adc[0] = DIV_ROUND_UP((angle - 50) * 2047, 974);
+        adc[1] = 4095;
+        break;
+    case 2:
+        adc[0] = 2047 + DIV_ROUND_UP((angle - 1024) * 2048, 974);
+        adc[1] = 4095;
+        break;
+    case 3:
+        adc[0] = 4095;
+        adc[1] = 4095 - DIV_ROUND_UP((angle - 1074) * 2048, 974);
+        break;
+    case 4:
+        adc[0] = 4095;
+        adc[1] = 2047 - DIV_ROUND_UP((angle - 2048) * 2047, 974);
+        break;
+    case 5:
+        adc[0] = 4095 - DIV_ROUND_UP((angle - 2098) * 2048, 974);
+        adc[1] = 0;
+        break;
+    case 6:
+        adc[0] = 2047 - DIV_ROUND_UP((angle - 3072) * 2047, 973);
+        adc[1] = 0;
+        break;
+    case 7:
+        adc[0] = 0;
+        adc[1] = DIV_ROUND_UP((angle - 3122) * 2047, 973);
+        break;
+    }
 }
 
-static void synth_input_step_knob(void *opaque)
+static void synth_input_step_knob(PlayRTMachine *s, unsigned knob)
 {
-    PlayRTMachine *s = opaque;
     SynthPanel *panel = &s->synth_panel;
-    int knob = panel->pending_knob;
 
-    if (!panel->pending_steps) {
+    if (!panel->pending_steps || panel->pending_knob != knob) {
         return;
     }
+    int64_t now = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
+    if (now < panel->next_knob_step_ms) {
+        return;
+    }
+    /* The firmware averages 16 readings of each channel. Update only
+     * when a new A/B scan starts so both channels see the same detent. */
+    panel->next_knob_step_ms = now + 12;
     int direction = panel->pending_steps > 0 ? 1 : -1;
     panel->pending_steps -= direction;
     synth_input_touch(s, knob);
-    synth_input_set_knob_phase(s, knob, s->knob_phase[knob] + direction * 4);
+    synth_input_set_knob_phase(s, knob, s->knob_phase[knob] + direction);
     s->last_knob = knob;
     s->knob_sample_logs = 0;
-    play_skin_rotary(play_skin, knob, direction,
-                     s->gesture_active && s->gesture_knob == knob);
-
-    /* Give the ADC scan a chance to see each angle. A whole drag applied
-     * in one batch can wrap past half a turn and read as a reversal. */
-    timer_mod(panel->knob_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 12);
 }
 
 static void synth_input_rotate(PlayRTMachine *s, int knob, int steps)
@@ -4296,9 +4338,8 @@ static void synth_input_rotate(PlayRTMachine *s, int knob, int steps)
         panel->pending_steps = 0;
     }
     panel->pending_steps = CLAMP(panel->pending_steps + steps, -32, 32);
-    if (!timer_pending(panel->knob_timer)) {
-        synth_input_step_knob(s);
-    }
+    play_skin_rotary(play_skin, knob, steps > 0 ? 1 : -1,
+                     s->gesture_active && s->gesture_knob == knob);
 }
 
 static void synth_input_key(PlayRTMachine *s, InputKeyEvent *event)
@@ -5093,13 +5134,11 @@ static void play_rt_common_init(MachineState *machine, hwaddr image_base)
         memset(panel->boot.flash, 0xff, sizeof(panel->boot.flash));
         panel->boot.flash_status = 0x80;
         panel->spi.transfer = synth_panel_transfer;
-        panel->knob_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL,
-                                         synth_input_step_knob, s);
         panel->touch_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL,
                                           synth_input_release_touch, s);
         s->i2c[0].touch_present = s->i2c[1].touch_present = true;
         for (unsigned knob = 0; knob < ARRAY_SIZE(s->knob_phase); knob++) {
-            synth_input_set_knob_phase(s, knob, s->knob_phase[knob]);
+            synth_input_set_knob_phase(s, knob, 0);
         }
         panel->ready_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL,
                                           synth_panel_power_on, s);
@@ -5229,7 +5268,6 @@ static void play_rt_finalize(Object *obj)
     timer_free(s->led_dma_timer);
     timer_free(s->usb1_host_timer);
     timer_free(s->synth_panel.ready_timer);
-    timer_free(s->synth_panel.knob_timer);
     timer_free(s->synth_panel.touch_timer);
     timer_free(s->gpt1_compare_timer);
     timer_free(s->lpspi3.eve_swap_timer);

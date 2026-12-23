@@ -45,7 +45,7 @@ When launching from another directory, set `PLAY_SYNTH_SKIN_PATH` to the absolut
 python3 tests/synth/trace-boot.py .build/firmware/synth.bin .build/synth-card.img
 ```
 
-The test checks stock firmware boot, pad presses and releases, the screen encoder position, and the ADC samples during a parameter knob drag. It also switches between firmware pages repeatedly to check that the display keeps responding when the EVE command FIFO wraps. It writes the final display snapshot, a faceplate screenshot, and a 44.1 kHz stereo WAV under `.build/synth-boot-*/`, and checks that quiet idle output is followed by audible PCM after the press.
+The test checks stock firmware boot, pad presses and releases, the screen encoder position, and uniform decoded parameter-knob steps over full turns and drags. It also switches between firmware pages repeatedly to check that the display keeps responding when the EVE command FIFO wraps. It writes the final display snapshot, a faceplate screenshot, and a 44.1 kHz stereo WAV under `.build/synth-boot-*/`, and checks that quiet idle output is followed by audible PCM after the press.
 
 The hardware probe exercises GPT1 compare, the GPIO2 ready interrupt, LPSPI4 pad packets, and one RGB write independently of the stock image. It requires `arm-none-eabi-gcc` and `arm-none-eabi-objcopy`.
 

@@ -1,0 +1,224 @@
+diff --git a/ui/cocoa.m b/ui/cocoa.m
+--- a/ui/cocoa.m
++++ b/ui/cocoa.m
+@@ -50,6 +50,7 @@
+ #include "qemu/error-report.h"
+ #include <Carbon/Carbon.h>
+ #include "hw/core/cpu.h"
++#include "hw/core/boards.h"
+
+ #ifndef MAC_OS_VERSION_14_0
+ #define MAC_OS_VERSION_14_0 140000
+@@ -327,6 +328,7 @@
+ - (void) ungrabMouse;
+ - (void) setFullGrab:(id)sender;
+ - (void) handleMonitorInput:(NSEvent *)event;
++- (void) queuePanelPosition:(NSEvent *)event;
+ - (bool) handleEvent:(NSEvent *)event;
+ - (bool) handleEventLocked:(NSEvent *)event;
+ - (void) notifyMouseModeChange;
+@@ -336,6 +338,7 @@
+ @end
+
+ QemuCocoaView *cocoaView;
++static bool cocoa_synth_panel;
+
+ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEventRef cgEvent, void *userInfo)
+ {
+@@ -639,16 +642,26 @@
+ {
+     [[self window] setContentAspectRatio:NSMakeSize(screen.width, screen.height)];
+
+-    if (getenv("PLAY_SKIN_PATH")) {
++    if (cocoa_synth_panel || getenv("PLAY_SKIN_PATH")) {
+         BOOL fullscreen = ([[self window] styleMask] &
+                            NSWindowStyleMaskFullScreen) != 0;
++        NSWindow *window = [self window];
+         NSSize area = fullscreen ? [self screenSafeAreaSize] :
+-            [[[self window] screen] visibleFrame].size;
+-        if (!fullscreen) {
+-            area.width = MAX(1, area.width - 80);
+-            area.height = MAX(1, area.height - 80);
+-        }
+-        [[self window] setContentSize:[self playSkinSizeForArea:area]];
++            [[window screen] visibleFrame].size;
++        if (cocoa_synth_panel) {
++            if (!fullscreen) {
++                NSRect available = NSMakeRect(0, 0, area.width, area.height);
++                area = [window contentRectForFrameRect:
++                    NSInsetRect(available, 18, 18)].size;
++            }
++            [window setContentSize:[self fixAspectRatio:area]];
++        } else {
++            if (!fullscreen) {
++                area.width = MAX(1, area.width - 80);
++                area.height = MAX(1, area.height - 80);
++            }
++            [window setContentSize:[self playSkinSizeForArea:area]];
++        }
+         [[self window] center];
+         return;
+     }
+@@ -1072,6 +1085,15 @@
+             }
+             return true;
+         case NSEventTypeScrollWheel:
++            if (cocoa_synth_panel) {
++                NSPoint p = [self convertPoint:[event locationInWindow]
++                                     fromView:nil];
++                if ([event window] != [self window] ||
++                    !NSPointInRect(p, [self bounds])) {
++                    return false;
++                }
++                [self queuePanelPosition:event];
++            }
+             /*
+              * Send wheel events to the guest regardless of window focus.
+              * This is in-line with standard Mac OS X UI behaviour.
+@@ -1103,8 +1125,36 @@
+     }
+ }
+
++/* Called with the BQL held. Translate from AppKit's bottom-left origin
++ * using the view itself, including when the window has been resized. */
++- (void) queuePanelPosition:(NSEvent *)event
++{
++    NSRect bounds = [self bounds];
++    NSPoint p = [self convertPoint:[event locationInWindow] fromView:nil];
++    CGFloat x = (p.x - NSMinX(bounds)) / NSWidth(bounds);
++    CGFloat y = (NSMaxY(bounds) - p.y) / NSHeight(bounds);
++
++    qemu_input_queue_abs(dcl.con, INPUT_AXIS_X,
++                         CLAMP((int)(x * screen.width), 0, screen.width - 1),
++                         0, screen.width - 1);
++    qemu_input_queue_abs(dcl.con, INPUT_AXIS_Y,
++                         CLAMP((int)(y * screen.height), 0, screen.height - 1),
++                         0, screen.height - 1);
++}
++
+ - (void) handleMouseEvent:(NSEvent *)event button:(InputButton)button down:(bool)down
+ {
++    if (cocoa_synth_panel) {
++        if (!isAbsoluteEnabled) {
++            return;
++        }
++        with_bql(^{
++            [self queuePanelPosition:event];
++            qemu_input_queue_btn(dcl.con, button, down);
++            qemu_input_event_sync();
++        });
++        return;
++    }
+     if (!isMouseGrabbed && !(isAbsoluteEnabled && getenv("PLAY_SKIN_PATH"))) {
+         return;
+     }
+@@ -1118,6 +1168,15 @@
+
+ - (void) handleMouseEvent:(NSEvent *)event
+ {
++    if (cocoa_synth_panel) {
++        if (isAbsoluteEnabled) {
++            with_bql(^{
++                [self queuePanelPosition:event];
++                qemu_input_event_sync();
++            });
++        }
++        return;
++    }
+     if (!isMouseGrabbed && !(isAbsoluteEnabled && getenv("PLAY_SKIN_PATH"))) {
+         return;
+     }
+@@ -1149,7 +1208,7 @@
+ - (void) mouseEntered:(NSEvent *)event
+ {
+     if (isAbsoluteEnabled && !isMouseGrabbed &&
+-        !getenv("PLAY_SKIN_PATH")) {
++        !cocoa_synth_panel && !getenv("PLAY_SKIN_PATH")) {
+         [self grabMouse];
+     }
+ }
+@@ -1191,7 +1250,7 @@
+
+ - (void) mouseUp:(NSEvent *)event
+ {
+-    if (!isMouseGrabbed && !(isAbsoluteEnabled && getenv("PLAY_SKIN_PATH"))) {
++    if (!cocoa_synth_panel && !isMouseGrabbed && !(isAbsoluteEnabled && getenv("PLAY_SKIN_PATH"))) {
+         [self grabMouse];
+     }
+
+@@ -1212,6 +1271,9 @@
+ {
+     COCOA_DEBUG("QemuCocoaView: grabMouse\n");
+
++    if (cocoa_synth_panel) {
++        return;
++    }
+     if (qemu_name)
+         [[self window] setTitle:[NSString stringWithFormat:@"QEMU %s - (Press  " UC_CTRL_KEY " " UC_ALT_KEY " G  to release Mouse)", qemu_name]];
+     else
+@@ -1228,7 +1290,7 @@
+     if (qemu_name)
+         [[self window] setTitle:[NSString stringWithFormat:@"QEMU %s", qemu_name]];
+     else
+-        [[self window] setTitle:@"QEMU"];
++        [[self window] setTitle:cocoa_synth_panel ? @"SynthEmu" : @"QEMU"];
+     [self unhideCursor];
+     CGAssociateMouseAndMouseCursorPosition(TRUE);
+     isMouseGrabbed = FALSE;
+@@ -1275,6 +1337,9 @@
+         qemu_input_queue_btn(dcl.con, INPUT_BUTTON_LEFT, false);
+         qemu_input_queue_btn(dcl.con, INPUT_BUTTON_RIGHT, false);
+         qemu_input_queue_btn(dcl.con, INPUT_BUTTON_MIDDLE, false);
++        if (cocoa_synth_panel) {
++            qemu_input_event_sync();
++        }
+     });
+ }
+ @end
+@@ -1335,7 +1400,8 @@
+         }
+         [window setAcceptsMouseMovedEvents:YES];
+         [window setCollectionBehavior:NSWindowCollectionBehaviorFullScreenPrimary];
+-        [window setTitle:qemu_name ? [NSString stringWithFormat:@"QEMU %s", qemu_name] : @"QEMU"];
++        [window setTitle:qemu_name ? [NSString stringWithFormat:@"QEMU %s", qemu_name] :
++                         (cocoa_synth_panel ? @"SynthEmu" : @"QEMU")];
+         [window setContentView:cocoaView];
+         [window makeKeyAndOrderFront:self];
+         [window center];
+@@ -1446,7 +1512,7 @@
+                                      willUseFullScreenPresentationOptions:(NSApplicationPresentationOptions)proposedOptions;
+
+ {
+-    if (getenv("PLAY_SKIN_PATH")) {
++    if (cocoa_synth_panel || getenv("PLAY_SKIN_PATH")) {
+         return (proposedOptions & ~(NSApplicationPresentationAutoHideDock |
+                                     NSApplicationPresentationHideMenuBar)) |
+                NSApplicationPresentationHideDock |
+@@ -2135,6 +2201,9 @@
+
+     COCOA_DEBUG("qemu_cocoa: cocoa_display_init\n");
+
++    cocoa_synth_panel = current_machine &&
++        object_dynamic_cast(OBJECT(current_machine), MACHINE_TYPE_NAME("synth"));
++
+     // Pull this console process up to being a fully-fledged graphical
+     // app with a menubar and Dock icon
+     ProcessSerialNumber psn = { 0, kCurrentProcess };
+@@ -2154,7 +2223,7 @@
+         [controller setFullGrab: nil];
+     }
+
+-    if (opts->has_show_cursor && opts->show_cursor) {
++    if (cocoa_synth_panel || (opts->has_show_cursor && opts->show_cursor)) {
+         cursor_hide = 0;
+     }
+     if (opts->u.cocoa.has_swap_opt_cmd) {
+@@ -2165,6 +2234,7 @@
+         left_command_key_enabled = 0;
+     }
+
+-    if (opts->u.cocoa.has_zoom_to_fit && opts->u.cocoa.zoom_to_fit) {
++    if (cocoa_synth_panel ||
++        (opts->u.cocoa.has_zoom_to_fit && opts->u.cocoa.zoom_to_fit)) {
+         [cocoaView window].styleMask |= NSWindowStyleMaskResizable;
+     }

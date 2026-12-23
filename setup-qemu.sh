@@ -41,7 +41,15 @@ done
 # validated Delugemu backend fix so Play audio is converted to the real device.
 for patch in \
     "$here/qemu-patches/0001-coreaudio-multichannel-and-sample-rate.patch" \
-    "$here/qemu-patches/0002-cocoa-fullscreen-fit.patch"; do
+    "$here/qemu-patches/0002-cocoa-fullscreen-fit.patch" \
+    "$here/qemu-patches/0003-cocoa-synth-panel.patch"; do
+    # The Synth patch extends the Play Cocoa block, so its presence also
+    # means the preceding Cocoa patch is in place.
+    if [[ "$patch" == */0002-cocoa-fullscreen-fit.patch ]] &&
+        git -C "$dest" apply --reverse --check \
+            "$here/qemu-patches/0003-cocoa-synth-panel.patch" 2>/dev/null; then
+        continue
+    fi
     if git -C "$dest" apply --reverse --check "$patch" 2>/dev/null; then
         : # already applied
     elif git -C "$dest" apply --check "$patch"; then

@@ -43,7 +43,16 @@ for patch in \
     "$here/qemu-patches/0001-coreaudio-multichannel-and-sample-rate.patch" \
     "$here/qemu-patches/0002-cocoa-fullscreen-fit.patch" \
     "$here/qemu-patches/0003-cocoa-synth-panel.patch" \
-    "$here/qemu-patches/0004-cocoa-synth-integer-scale.patch"; do
+    "$here/qemu-patches/0004-cocoa-synth-integer-scale.patch" \
+    "$here/qemu-patches/0005-cocoa-synth-skip-hover.patch"; do
+    case "$patch" in
+        */0002-cocoa-fullscreen-fit.patch|*/0003-cocoa-synth-panel.patch|*/0004-cocoa-synth-integer-scale.patch)
+            if git -C "$dest" apply --reverse --check \
+                "$here/qemu-patches/0005-cocoa-synth-skip-hover.patch" 2>/dev/null; then
+                continue
+            fi
+            ;;
+    esac
     case "$patch" in
         */0002-cocoa-fullscreen-fit.patch|*/0003-cocoa-synth-panel.patch)
             if git -C "$dest" apply --reverse --check \

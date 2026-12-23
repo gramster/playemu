@@ -439,6 +439,10 @@ typedef struct PlayRTLPSPI {
     unsigned eve_cmd_updates;
     uint16_t eve_cmd_read;
     uint16_t eve_dl_offset;
+    QEMUTimer *eve_swap_timer;
+    int64_t eve_scanout_origin;
+    uint16_t eve_pending_dl;
+    bool trace_cs;
     uint8_t (*transfer)(struct PlayRTLPSPI *spi, uint8_t byte);
 } PlayRTLPSPI;
 
@@ -454,6 +458,7 @@ typedef struct SynthPanel {
     uint8_t command;
     unsigned position;
     uint8_t led_request[4];
+    uint16_t knob_adc[15][2];
     uint64_t keyboard_pads;
     uint64_t latched_pads;
     QEMUTimer *touch_timer;
@@ -476,6 +481,7 @@ typedef struct PlayRTMachine {
     MemoryRegion ccm;
     uint32_t ccm_regs[0x90 / 4];
     MemoryRegion iomuxc_gpr;
+    MemoryRegion synth_iomuxc;
     uint32_t iomuxc_gpr_regs[0x48 / 4];
     MemoryRegion semc;
     uint32_t semc_regs[64];
@@ -986,9 +992,44 @@ static void play_rt_audio_exit(Notifier *notifier, void *data)
     }
 }
 
+static void play_eve_present(uint8_t *mem, uint16_t dl_offset, unsigned *swaps,
+                             const char *name)
+{
+    (*swaps)++;
+    play_skin_eve_swap(play_skin, mem, dl_offset);
+    play_eve_snapshot(mem, dl_offset, *swaps);
+    qemu_log_mask(LOG_UNIMP, "%s: display swap %u (CMD_SWAP, DL bytes %u)\n",
+                  name, *swaps, dl_offset);
+    if (*swaps <= 3) {
+        qemu_log_mask(LOG_UNIMP, "%s: DL %08x %08x %08x %08x\n", name,
+                      play_eve_dl_word(mem, 0), play_eve_dl_word(mem, 1),
+                      play_eve_dl_word(mem, 2), play_eve_dl_word(mem, 3));
+    }
+}
+
+static bool synth_eve_queue_swap(PlayRTLPSPI *spi, uint16_t dl_offset)
+{
+    const uint8_t *mem = spi->eve_mem;
+    uint32_t frequency = ldl_le_p(mem + 0x30200c);
+    uint64_t clocks = (uint64_t)lduw_le_p(mem + 0x30202c) *
+                      lduw_le_p(mem + 0x302040) * mem[0x302070];
+
+    if (!frequency || !clocks) {
+        return false;
+    }
+    int64_t frame_ns = MAX(1, clocks * NANOSECONDS_PER_SECOND / frequency);
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int64_t elapsed = now - spi->eve_scanout_origin;
+    spi->eve_pending_dl = dl_offset;
+    spi->eve_mem[0x302054] = 2; /* REG_DLSWAP: swap at the next frame. */
+    timer_mod_ns(spi->eve_swap_timer, now + frame_ns - elapsed % frame_ns);
+    return true;
+}
+
 static void play_eve_process_cmd(uint8_t *mem, uint16_t *read_pos,
                                  uint16_t write_pos, uint16_t *dl_offset,
-                                 unsigned *swaps, const char *name)
+                                 unsigned *swaps, const char *name,
+                                 PlayRTLPSPI *spi)
 {
     unsigned limit = 1024;
     static uint32_t font_addr[32];
@@ -1003,6 +1044,11 @@ static void play_eve_process_cmd(uint8_t *mem, uint16_t *read_pos,
             break;
         }
         uint32_t word = play_eve_cmd_word(mem, *read_pos);
+        if (spi && spi->eve_swap_timer && timer_pending(spi->eve_swap_timer) &&
+            (word == 0xffffff00 || word == 0xffffff01)) {
+            /* CMD_DLSTART waits for the current display list to scan out. */
+            break;
+        }
         unsigned needed = 4;
         switch (word) {
         case 0xffffff1d: /* CMD_MEMCPY */
@@ -1078,19 +1124,8 @@ static void play_eve_process_cmd(uint8_t *mem, uint16_t *read_pos,
                                  ((uint32_t)lround(matrix[i] * 256) & mask));
             }
         } else if (word == 0xffffff01) { /* CMD_SWAP */
-            (*swaps)++;
-            play_skin_eve_swap(play_skin, mem, *dl_offset);
-            play_eve_snapshot(mem, *dl_offset, *swaps);
-            qemu_log_mask(LOG_UNIMP,
-                          "%s: display swap %u (CMD_SWAP, DL bytes %u)\n",
-                          name, *swaps, *dl_offset);
-            if (*swaps <= 3) {
-                qemu_log_mask(LOG_UNIMP,
-                              "%s: DL %08x %08x %08x %08x\n", name,
-                              play_eve_dl_word(mem, 0),
-                              play_eve_dl_word(mem, 1),
-                              play_eve_dl_word(mem, 2),
-                              play_eve_dl_word(mem, 3));
+            if (!spi || !spi->eve_swap_timer || !synth_eve_queue_swap(spi, *dl_offset)) {
+                play_eve_present(mem, *dl_offset, swaps, name);
             }
         } else if (word == 0xffffff1d) { /* CMD_MEMCPY */
             uint32_t dst = play_eve_cmd_word(mem, *read_pos);
@@ -1280,10 +1315,16 @@ static void play_eve_process_cmd(uint8_t *mem, uint16_t *read_pos,
 /* FT81x REG_CMDB_WRITE is a byte stream into the same RAM_CMD ring. The
  * controller owns REG_CMD_WRITE and consumes complete commands as they
  * arrive; REG_CMDB_SPACE reports the ring's remaining room. */
+static void play_eve_set_command_space(uint8_t *mem, uint16_t read_pos,
+                                       uint16_t write_pos)
+{
+    stl_le_p(mem + 0x302574, 4092 - ((write_pos - read_pos) & 0xfff));
+}
+
 static void play_eve_cmdb_byte(uint8_t *mem, uint16_t *read_pos,
                                uint16_t *dl_offset, unsigned *swaps,
                                const char *name, uint32_t address,
-                               uint8_t value)
+                               uint8_t value, PlayRTLPSPI *spi)
 {
     unsigned index = address - 0x302578;
     uint16_t write_pos = mem[0x3020fc] | (mem[0x3020fd] << 8);
@@ -1294,12 +1335,8 @@ static void play_eve_cmdb_byte(uint8_t *mem, uint16_t *read_pos,
     write_pos = (write_pos + 4) & 0xfff;
     mem[0x3020fc] = write_pos;
     mem[0x3020fd] = write_pos >> 8;
-    play_eve_process_cmd(mem, read_pos, write_pos, dl_offset, swaps, name);
-    unsigned used = (write_pos - *read_pos) & 0xfff;
-    uint32_t space = 4092 - used;
-    for (unsigned i = 0; i < 4; i++) {
-        mem[0x302574 + i] = space >> (8 * i);
-    }
+    play_eve_process_cmd(mem, read_pos, write_pos, dl_offset, swaps, name, spi);
+    play_eve_set_command_space(mem, *read_pos, write_pos);
 }
 
 static uint64_t play_k66_mcg_read(void *opaque, hwaddr offset, unsigned size)
@@ -1769,7 +1806,7 @@ static uint8_t play_k66_eve_transfer(PlayK66Machine *s, uint8_t byte)
             if (addr >= 0x302578 && addr <= 0x30257b) {
                 play_eve_cmdb_byte(s->eve_mem, &s->eve_cmd_read,
                                    &s->eve_dl_offset, &s->eve_swaps,
-                                   "play-k66.eve", addr, byte);
+                                   "play-k66.eve", addr, byte, NULL);
                 return 0;
             }
             s->eve_mem[addr] = byte;
@@ -1803,7 +1840,7 @@ static uint8_t play_k66_eve_transfer(PlayK66Machine *s, uint8_t byte)
                                      (s->eve_mem[0x3020fd] << 8);
                     play_eve_process_cmd(s->eve_mem, &s->eve_cmd_read,
                                          write & 0xfff, &s->eve_dl_offset,
-                                         &s->eve_swaps, "play-k66.eve");
+                                         &s->eve_swaps, "play-k66.eve", NULL);
                 }
             }
             if (addr >= 0x302000 && addr < 0x303000 &&
@@ -3451,9 +3488,7 @@ static void play_rt_adc_write(void *opaque, hwaddr offset,
             adc->sampled_mux = mux;
             adc->sampled_axis = channel == 5;
             if (s->synth_panel.touch_timer) {
-                double angle = s->knob_phase[mux] * (2 * G_PI / 128);
-                double axis = channel == 13 ? -cos(angle) : sin(angle);
-                adc->result = (uint16_t)lround(2047.5 + 1850 * axis);
+                adc->result = s->synth_panel.knob_adc[mux][channel == 5];
             } else {
                 adc->result = channel == 13 ?
                               play_knob_a[s->knob_phase[mux]] :
@@ -3522,6 +3557,25 @@ static const MemoryRegionOps play_rt_enc1_ops = {
     .valid.max_access_size = 2,
 };
 
+static void play_rt_eve_consume(PlayRTLPSPI *spi)
+{
+    uint16_t write = lduw_le_p(spi->eve_mem + 0x3020fc) & 0xfff;
+    play_eve_process_cmd(spi->eve_mem, &spi->eve_cmd_read, write,
+                         &spi->eve_dl_offset, &spi->swaps, "play-rt.eve", spi);
+    if (spi->eve_swap_timer) {
+        play_eve_set_command_space(spi->eve_mem, spi->eve_cmd_read, write);
+    }
+}
+
+static void synth_eve_vblank(void *opaque)
+{
+    PlayRTLPSPI *spi = opaque;
+
+    spi->eve_mem[0x302054] = 0;
+    play_eve_present(spi->eve_mem, spi->eve_pending_dl, &spi->swaps, "play-rt.eve");
+    play_rt_eve_consume(spi);
+}
+
 static void play_rt_eve_write(PlayRTLPSPI *spi, uint32_t addr, uint8_t byte)
 {
     if (addr >= 4 * MiB) {
@@ -3530,11 +3584,17 @@ static void play_rt_eve_write(PlayRTLPSPI *spi, uint32_t addr, uint8_t byte)
     if (addr >= 0x302578 && addr <= 0x30257b) {
         play_eve_cmdb_byte(spi->eve_mem, &spi->eve_cmd_read,
                            &spi->eve_dl_offset, &spi->swaps,
-                           "play-rt.eve", addr, byte);
+                           "play-rt.eve", addr, byte, spi);
         return;
+    }
+    if (spi->eve_swap_timer && addr == 0x302070 && spi->eve_mem[addr] != byte) {
+        spi->eve_scanout_origin = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     }
     spi->eve_mem[addr] = byte;
     if (addr == 0x302054 && byte) { /* REG_DLSWAP */
+        if (byte == 2 && spi->eve_swap_timer && synth_eve_queue_swap(spi, 8 * KiB)) {
+            return;
+        }
         spi->swaps++;
         spi->eve_mem[addr] = 0; /* Hardware completes the swap. */
         play_skin_eve_swap(play_skin, spi->eve_mem, 8 * KiB);
@@ -3558,11 +3618,7 @@ static void play_rt_eve_write(PlayRTLPSPI *spi, uint32_t addr, uint8_t byte)
                           play_eve_dl_word(spi->eve_mem + 0x8000, 1));
         }
         if (addr == 0x3020ff) {
-            uint16_t write = spi->eve_mem[0x3020fc] |
-                             (spi->eve_mem[0x3020fd] << 8);
-            play_eve_process_cmd(spi->eve_mem, &spi->eve_cmd_read,
-                                 write & 0xfff, &spi->eve_dl_offset,
-                                 &spi->swaps, "play-rt.eve");
+            play_rt_eve_consume(spi);
         }
     }
     if (addr >= 0x302000 && addr < 0x303000 &&
@@ -3642,7 +3698,8 @@ static uint8_t synth_panel_transfer(PlayRTLPSPI *spi, uint8_t byte)
         unsigned index = panel->led_request[0];
 
         panel->command = 0;
-        if (index < SYNTH_PAD_COUNT) {
+        if (index < SYNTH_PAD_COUNT &&
+            memcmp(panel->leds[index], panel->led_request + 1, 3) != 0) {
             memcpy(panel->leds[index], panel->led_request + 1, 3);
             play_skin_synth_led(play_skin, index, panel->leds[index]);
             qemu_log_mask(LOG_UNIMP, "synth.panel: LED %u = %02x %02x %02x\n",
@@ -3902,8 +3959,10 @@ static void play_rt_gpio1_write(void *opaque, hwaddr offset,
     if ((old_dr ^ s->gpio1_regs[0]) & (1u << 28)) {
         s->lpspi3.cs_active = !(s->gpio1_regs[0] & (1u << 28));
         s->lpspi3.transaction_byte = 0;
-        qemu_log_mask(LOG_UNIMP, "play-rt.eve: CS %s\n",
-                      s->lpspi3.cs_active ? "low" : "high");
+        if (s->lpspi3.trace_cs) {
+            qemu_log_mask(LOG_UNIMP, "play-rt.eve: CS %s\n",
+                          s->lpspi3.cs_active ? "low" : "high");
+        }
     }
 }
 
@@ -4158,6 +4217,16 @@ static void synth_input_touch(PlayRTMachine *s, unsigned knob)
               qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 150);
 }
 
+static void synth_input_set_knob_phase(PlayRTMachine *s, unsigned knob,
+                                       unsigned phase)
+{
+    s->knob_phase[knob] = phase & 127;
+    double angle = s->knob_phase[knob] * (2 * G_PI / 128);
+
+    s->synth_panel.knob_adc[knob][0] = lround(2047.5 - 1850 * cos(angle));
+    s->synth_panel.knob_adc[knob][1] = lround(2047.5 + 1850 * sin(angle));
+}
+
 static void synth_input_rotate(PlayRTMachine *s, int knob, int direction)
 {
     if (knob < 0) {
@@ -4165,7 +4234,7 @@ static void synth_input_rotate(PlayRTMachine *s, int knob, int direction)
         return;
     }
     synth_input_touch(s, knob);
-    s->knob_phase[knob] = (s->knob_phase[knob] + direction * 4) & 127;
+    synth_input_set_knob_phase(s, knob, s->knob_phase[knob] + direction * 4);
     s->last_knob = knob;
     s->knob_sample_logs = 0;
     play_skin_rotary(play_skin, knob, direction, s->gesture_active);
@@ -4821,6 +4890,12 @@ static void play_rt_common_init(MachineState *machine, hwaddr image_base)
     s->lpspi3.eve_mem[0x302000] = 0x7c; /* FT81x REG_ID. */
     s->lpspi3.eve_mem[0x302574] = 0xfc; /* REG_CMDB_SPACE = 4092. */
     s->lpspi3.eve_mem[0x302575] = 0x0f;
+    s->lpspi3.trace_cs = image_base != SYNTH_IMAGE_BASE || getenv("PLAY_EVE_SPI_TRACE");
+    if (image_base == SYNTH_IMAGE_BASE) {
+        stl_le_p(s->lpspi3.eve_mem + 0x30200c, 60000000);
+        s->lpspi3.eve_swap_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                               synth_eve_vblank, &s->lpspi3);
+    }
 
     play_ram(&s->qspi, "play-rt.qspi", 0x60000000, 32 * MiB);
     play_ram(&s->itcm, "play-rt.itcm", 0, 512 * KiB);
@@ -4846,6 +4921,12 @@ static void play_rt_common_init(MachineState *machine, hwaddr image_base)
     sysbus_realize(SYS_BUS_DEVICE(core), &error_fatal);
 
     create_unimplemented_device("play-rt.peripherals", 0x40000000, 0x04000000);
+    if (image_base == SYNTH_IMAGE_BASE) {
+        memory_region_init_ram(&s->synth_iomuxc, NULL,
+                               "synth.iomuxc", 4 * KiB, &error_fatal);
+        memory_region_add_subregion_overlap(get_system_memory(), 0x401f8000,
+                                            &s->synth_iomuxc, 1);
+    }
     play_midi_init(&s->midi, machine, core, true);
     play_audio_open(machine, &s->audio_be, &s->audio_voice,
                     &s->audio_queue);
@@ -4942,6 +5023,9 @@ static void play_rt_common_init(MachineState *machine, hwaddr image_base)
         panel->touch_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL,
                                           synth_input_release_touch, s);
         s->i2c[0].touch_present = s->i2c[1].touch_present = true;
+        for (unsigned knob = 0; knob < ARRAY_SIZE(s->knob_phase); knob++) {
+            synth_input_set_knob_phase(s, knob, s->knob_phase[knob]);
+        }
         panel->ready_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL,
                                           synth_panel_power_on, s);
         memory_region_init_io(&panel->spi.mr, OBJECT(machine),
@@ -5072,6 +5156,7 @@ static void play_rt_finalize(Object *obj)
     timer_free(s->synth_panel.ready_timer);
     timer_free(s->synth_panel.touch_timer);
     timer_free(s->gpt1_compare_timer);
+    timer_free(s->lpspi3.eve_swap_timer);
     g_free(s->lpspi3.eve_mem);
 }
 

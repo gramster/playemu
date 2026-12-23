@@ -1,0 +1,16 @@
+diff --git a/ui/cocoa.m b/ui/cocoa.m
+--- a/ui/cocoa.m
++++ b/ui/cocoa.m
+@@ -1246,7 +1246,11 @@
+
+ - (void) mouseMoved:(NSEvent *)event
+ {
+-    [self handleMouseEvent:event];
++    /* SynthEmu has no hover state. Clicks and scrolling send their own
++     * coordinates, and mouseDragged still drives rotary gestures. */
++    if (!cocoa_synth_panel) {
++        [self handleMouseEvent:event];
++    }
+ }
+
+ - (void) mouseDown:(NSEvent *)event

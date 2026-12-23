@@ -18,15 +18,15 @@ python3 make_test_sd.py .build/synth-card.img
 On macOS, launch the window with Core Audio. Wait for the grid update to finish, then click a pad or use the number keys once the Oscillator screen appears.
 
 ```sh
-PLAY_AUDIO_PREFILL=8192 .qemu-src/build/qemu-system-arm \
+PLAY_AUDIO_PREFILL=4096 .qemu-src/build/qemu-system-arm \
   -M synth,audiodev=synth \
-  -audiodev coreaudio,id=synth,out.buffer-length=30000,out.buffer-count=8 \
+  -audiodev coreaudio,id=synth,timer-period=5000,out.buffer-length=12000,out.buffer-count=4 \
   -display cocoa,show-cursor=on,zoom-to-fit=on -serial none -monitor none \
   -kernel .build/firmware/synth.bin \
   -drive if=sd,format=raw,file=.build/synth-card.img,snapshot=on
 ```
 
-On Linux, use `-display sdl` and replace `coreaudio` with `pa`. That host configuration has yet to be verified for Synth. The stock image programs the virtual grid at startup. The progress display can take about a minute on the tested Mac. The SD overlay keeps the base card image read-only from the guest's perspective, and changes are discarded when QEMU exits.
+On Linux, use `-display sdl` and `-audiodev pa,id=synth`. That host configuration has yet to be verified for Synth. The stock image programs the virtual grid at startup. The progress display can take about a minute on the tested Mac. The SD overlay keeps the base card image read-only from the guest's perspective, and changes are discarded when QEMU exits.
 
 On macOS, the window opens at the largest whole-number scale that fits the visible desktop. Drag an edge to snap to another scale, or press Control–Command–F for fullscreen. The native 320 × 240 LCD and the rest of the faceplate scale together in Mac backing pixels. On a desktop too small for 1×, the window fits available space. The pointer remains visible and can leave the window normally.
 
@@ -55,4 +55,6 @@ python3 tests/synth/test-panel.py
 
 ## Model
 
-Synth uses the shared Cortex-M7 and EVE models with its raw image loaded at `0x60040000`. The main firmware runs unmodified. The companion MCU is modeled at its SWD, SRAM, flash controller, and pad interfaces. The stock updater sends its ordinary FTFA commands to virtual flash. At runtime, the model exchanges 60 pad states and indexed RGB values over LPSPI4. GPT1 compare interrupts drive deferred pad reads. The audio model consumes the stock SAI1 DMA ring and converts its signed Q31 samples to the shared 16-bit stereo output.
+Synth uses the shared Cortex-M7 and EVE models with its raw image loaded at `0x60040000`. The main firmware runs unmodified. The companion MCU is modeled at its SWD, SRAM, flash controller, and pad interfaces. The stock updater sends its ordinary FTFA commands to virtual flash. At runtime, the model exchanges 60 pad states and indexed RGB values over LPSPI4. GPT1 compare interrupts drive deferred pad reads. The audio model consumes the stock SAI1 DMA ring and converts its signed Q31 samples to the shared 16-bit stereo output. The macOS command uses a shorter audio buffer for lower pad-to-sound latency.
+
+The EVE model presents frames at scanout boundaries derived from the firmware’s display timing. On macOS, pointer motion without a click or drag stays on the host. The emulator still runs the firmware’s audio engines on the emulated CPU, so larger chords and more demanding patches can overload it.

@@ -29,6 +29,8 @@
 #include "system/system.h"
 #include "ui/input.h"
 #include "play_skin.h"
+#include "synth-panel-layout.h"
+#include <math.h>
 #include <math.h>
 
 /* Only one machine is instantiated per QEMU process. */
@@ -398,6 +400,9 @@ typedef struct PlayRTI2CBus {
     unsigned codec_tx_len;
     uint16_t codec_ptr;
     uint16_t codec_regs[128];
+    uint16_t touch_state;
+    bool touch_present;
+    bool touch_selected;
     unsigned codec_rx_count;
     unsigned codec_rx_phase;
 } PlayRTI2CBus;
@@ -449,6 +454,9 @@ typedef struct SynthPanel {
     uint8_t command;
     unsigned position;
     uint8_t led_request[4];
+    uint64_t keyboard_pads;
+    uint64_t latched_pads;
+    QEMUTimer *touch_timer;
     bool ready;
 } SynthPanel;
 
@@ -3287,7 +3295,14 @@ static uint64_t play_rt_lpi2c_read(void *opaque, hwaddr offset,
         if (s->codec_rx_count) {
             uint8_t byte;
 
-            if (s->key_selected && s->key_read) {
+            if (s->touch_selected && s->key_read) {
+                switch (s->key_ptr++) {
+                case 3: byte = s->touch_state & 0x3f; break;
+                case 4: byte = s->touch_state >> 6; break;
+                case 0xfd: byte = 0x3a; break;
+                default: byte = s->key_regs[(uint8_t)(s->key_ptr - 1)]; break;
+                }
+            } else if (s->key_selected && s->key_read) {
                 if (s->key_ptr == 3) { /* KEY_LCK_EC. */
                     byte = (s->key_regs[3] & 0xf0) | s->key_count;
                 } else if (s->key_ptr == 4 && s->key_count) { /* FIFO. */
@@ -3344,17 +3359,18 @@ static void play_rt_lpi2c_write(void *opaque, hwaddr offset,
             s->codec_selected = s->bus_index == 1 &&
                                 ((value >> 1) & 0x7f) == 0x0a;
             s->codec_read = !!(value & 1);
-            s->key_selected = ((value >> 1) & 0x7f) == 0x34 &&
+            s->touch_selected = s->touch_present && ((value >> 1) & 0x7f) == 0x28;
+            s->key_selected = !s->touch_present && ((value >> 1) & 0x7f) == 0x34 &&
                               !(s->bus_index == 1 &&
                                 getenv("PLAY_I2C1_NO_KEYPAD"));
             s->key_read = !!(value & 1);
-            if (s->key_selected && !s->key_read) {
+            if ((s->key_selected || s->touch_selected) && !s->key_read) {
                 s->key_expect_register = true;
             }
             if (!s->codec_read) {
                 s->codec_tx_len = 0;
             }
-            if (!s->codec_selected && !s->key_selected) {
+            if (!s->codec_selected && !s->key_selected && !s->touch_selected) {
                 s->lpi2c_status |= 0x400; /* NDF: no target model yet. */
             }
         } else if (cmd == 0 && s->codec_selected && !s->codec_read) {
@@ -3367,7 +3383,8 @@ static void play_rt_lpi2c_write(void *opaque, hwaddr offset,
                 s->codec_regs[(s->codec_ptr >> 1) & 127] =
                     (s->codec_tx[2] << 8) | s->codec_tx[3];
             }
-        } else if (cmd == 0 && s->key_selected && !s->key_read) {
+        } else if (cmd == 0 && (s->key_selected || s->touch_selected) &&
+                   !s->key_read) {
             if (s->key_expect_register) {
                 s->key_ptr = value;
                 s->key_expect_register = false;
@@ -3375,13 +3392,15 @@ static void play_rt_lpi2c_write(void *opaque, hwaddr offset,
                 s->key_regs[s->key_ptr] = value;
             }
         } else if (cmd == 1 && ((s->codec_selected && s->codec_read) ||
-                                (s->key_selected && s->key_read))) {
+                                ((s->key_selected || s->touch_selected) &&
+                                 s->key_read))) {
             s->codec_rx_count = ((unsigned)value & 0xff) + 1;
             s->codec_rx_phase = 0;
         } else if (cmd == 2) {
             s->lpi2c_status |= 0x200; /* SDF: STOP detected. */
             s->codec_selected = false;
             s->key_selected = false;
+            s->touch_selected = false;
         }
     }
 }
@@ -3431,9 +3450,15 @@ static void play_rt_adc_write(void *opaque, hwaddr offset,
         if (mux < 15 && (channel == 13 || channel == 5)) {
             adc->sampled_mux = mux;
             adc->sampled_axis = channel == 5;
-            adc->result = channel == 13 ?
-                          play_knob_a[s->knob_phase[mux]] :
-                          play_knob_b[s->knob_phase[mux]];
+            if (s->synth_panel.touch_timer) {
+                double angle = s->knob_phase[mux] * (2 * G_PI / 128);
+                double axis = channel == 13 ? -cos(angle) : sin(angle);
+                adc->result = (uint16_t)lround(2047.5 + 1850 * axis);
+            } else {
+                adc->result = channel == 13 ?
+                              play_knob_a[s->knob_phase[mux]] :
+                              play_knob_b[s->knob_phase[mux]];
+            }
         } else {
             adc->result = 0x800;
         }
@@ -3619,6 +3644,7 @@ static uint8_t synth_panel_transfer(PlayRTLPSPI *spi, uint8_t byte)
         panel->command = 0;
         if (index < SYNTH_PAD_COUNT) {
             memcpy(panel->leds[index], panel->led_request + 1, 3);
+            play_skin_synth_led(play_skin, index, panel->leds[index]);
             qemu_log_mask(LOG_UNIMP, "synth.panel: LED %u = %02x %02x %02x\n",
                           index, panel->leds[index][0], panel->leds[index][1],
                           panel->leds[index][2]);
@@ -3966,6 +3992,9 @@ static void play_rt_gpio2_write(void *opaque, hwaddr offset,
             panel->ready = false;
             panel->command = 0;
             memset(panel->leds, 0, sizeof(panel->leds));
+            for (unsigned i = 0; i < ARRAY_SIZE(panel->leds); i++) {
+                play_skin_synth_led(play_skin, i, panel->leds[i]);
+            }
             s->gpio2_regs[6] &= ~SYNTH_PANEL_READY;
             synth_panel_update_irq(s);
         }
@@ -4050,31 +4079,253 @@ static void play_rt_rotate(PlayRTMachine *s, int knob, int direction)
     }
 }
 
+static void synth_input_update_pad(PlayRTMachine *s, unsigned index)
+{
+    SynthPanel *panel = &s->synth_panel;
+    bool down = !!((panel->keyboard_pads | panel->latched_pads) & (1ull << index)) ||
+                s->held_code == index + 1;
+    uint8_t value = down ? 128 : 0;
+
+    if (panel->pads[index] != value) {
+        panel->pads[index] = value;
+        play_skin_pad(play_skin, index, down);
+        qemu_log_mask(LOG_UNIMP, "synth.input: pad %u = %u\n", index, value);
+        if (panel->ready) {
+            synth_panel_signal(s);
+        }
+    }
+}
+
+static bool synth_input_in_circle(int x, int y, int cx, int cy, int radius)
+{
+    int dx = x - cx, dy = y - cy;
+
+    return dx * dx + dy * dy <= radius * radius;
+}
+
+static int synth_input_knob_at(int x, int y)
+{
+    for (int i = 0; i < 15; i++) {
+        int cx = SYNTH_KNOB_X + (i % 5) * SYNTH_KNOB_STEP_X;
+        int cy = SYNTH_KNOB_Y + (i / 5) * SYNTH_KNOB_STEP_Y;
+
+        if (synth_input_in_circle(x, y, cx, cy, SYNTH_KNOB_RADIUS)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int synth_input_button_at(int x, int y)
+{
+    for (unsigned i = 0; i < ARRAY_SIZE(synth_panel_buttons); i++) {
+        const SynthPanelBox *b = &synth_panel_buttons[i];
+
+        if (x >= b->x && x < b->x + b->w &&
+            y >= b->y && y < b->y + b->h) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void synth_input_refresh_button(PlayRTMachine *s, unsigned button)
+{
+    play_skin_button(play_skin, button,
+        play_button_active(s->held_button, s->latched_buttons,
+                           s->shift_down, button));
+}
+
+static void synth_input_release_touch(void *opaque)
+{
+    PlayRTMachine *s = opaque;
+
+    if (s->gesture_active && s->gesture_knob >= 0) {
+        timer_mod(s->synth_panel.touch_timer,
+                  qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 150);
+        return;
+    }
+    s->i2c[0].touch_state = s->i2c[1].touch_state = 0;
+}
+
+static void synth_input_touch(PlayRTMachine *s, unsigned knob)
+{
+    static const uint8_t bank[] = {0, 0, 1, 1, 1, 0, 0, 0, 1, 1, 0, 0, 0, 1, 1};
+    static const uint8_t bit[] = {4, 0, 1, 5, 3, 5, 3, 1, 0, 6, 8, 6, 2, 2, 7};
+    s->i2c[0].touch_state = s->i2c[1].touch_state = 0;
+    s->i2c[bank[knob]].touch_state = 1u << bit[knob];
+    timer_mod(s->synth_panel.touch_timer,
+              qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 150);
+}
+
+static void synth_input_rotate(PlayRTMachine *s, int knob, int direction)
+{
+    if (knob < 0) {
+        play_rt_rotate(s, knob, direction);
+        return;
+    }
+    synth_input_touch(s, knob);
+    s->knob_phase[knob] = (s->knob_phase[knob] + direction * 4) & 127;
+    s->last_knob = knob;
+    s->knob_sample_logs = 0;
+    play_skin_rotary(play_skin, knob, direction, s->gesture_active);
+}
+
+static void synth_input_key(PlayRTMachine *s, InputKeyEvent *event)
+{
+    SynthPanel *panel = &s->synth_panel;
+    int key = qemu_input_key_value_to_qcode(event->key);
+
+    if (key >= Q_KEY_CODE_1 && key <= Q_KEY_CODE_0) {
+        unsigned pad = key - Q_KEY_CODE_1;
+        uint64_t mask = 1ull << pad;
+
+        panel->keyboard_pads = event->down ? panel->keyboard_pads | mask :
+                                             panel->keyboard_pads & ~mask;
+        synth_input_update_pad(s, pad);
+    } else if (key == Q_KEY_CODE_SHIFT || key == Q_KEY_CODE_SHIFT_R) {
+        s->shift_down = event->down;
+        synth_input_refresh_button(s, 10);
+    } else if (key == Q_KEY_CODE_ESC && event->down) {
+        panel->latched_pads = 0;
+        s->latched_buttons = 0;
+        for (unsigned i = 0; i < ARRAY_SIZE(panel->pads); i++) {
+            synth_input_update_pad(s, i);
+        }
+        for (unsigned i = 0; i < ARRAY_SIZE(synth_panel_buttons); i++) {
+            synth_input_refresh_button(s, i);
+        }
+    }
+}
+
+static void synth_input_motion(PlayRTMachine *s, InputMoveEvent *move)
+{
+    bool horizontal = move->axis == INPUT_AXIS_X;
+    int value = qemu_input_scale_axis(move->value, INPUT_EVENT_ABS_MIN,
+                                     INPUT_EVENT_ABS_MAX, 0,
+                                     (horizontal ? SYNTH_PANEL_W : SYNTH_PANEL_H) - 1);
+    if (horizontal) {
+        s->pointer_x = value;
+    } else {
+        s->pointer_y = value;
+    }
+    if (s->gesture_active) {
+        if (s->gesture_knob >= 0) {
+            synth_input_touch(s, s->gesture_knob);
+        }
+        int vertical = s->gesture_y - s->pointer_y;
+        int sideways = s->pointer_x - s->gesture_x;
+        int delta = abs(vertical) >= abs(sideways) ? vertical : sideways;
+        int steps = delta / 12 - s->gesture_steps;
+        for (unsigned i = 0; i < MIN(16, abs(steps)); i++) {
+            int direction = steps > 0 ? 1 : -1;
+            synth_input_rotate(s, s->gesture_knob, direction);
+            s->gesture_steps += direction;
+        }
+    }
+}
+
+static void synth_input_button(PlayRTMachine *s, InputBtnEvent *event)
+{
+    SynthPanel *panel = &s->synth_panel;
+    int x = s->pointer_x, y = s->pointer_y;
+    int px = x - SYNTH_PAD_X, py = y - SYNTH_PAD_Y;
+    int pad = -1;
+    int knob = synth_input_knob_at(x, y);
+    bool encoder = synth_input_in_circle(x, y, SYNTH_ENCODER_X,
+                                        SYNTH_ENCODER_Y, SYNTH_ENCODER_RADIUS);
+    int button = encoder ? 6 : synth_input_button_at(x, y);
+
+    if (px >= 0 && py >= 0 && px / SYNTH_PAD_STEP < SYNTH_PAD_COLS &&
+        py / SYNTH_PAD_STEP < SYNTH_PAD_ROWS &&
+        px % SYNTH_PAD_STEP < SYNTH_PAD_SIZE && py % SYNTH_PAD_STEP < SYNTH_PAD_SIZE) {
+        pad = (py / SYNTH_PAD_STEP) * SYNTH_PAD_COLS + px / SYNTH_PAD_STEP;
+    }
+    if (event->button == INPUT_BUTTON_WHEEL_UP ||
+        event->button == INPUT_BUTTON_WHEEL_DOWN) {
+        if (event->down && (knob >= 0 || encoder)) {
+            synth_input_rotate(s, knob, event->button == INPUT_BUTTON_WHEEL_UP ? 1 : -1);
+        }
+        return;
+    }
+    if (event->button == INPUT_BUTTON_RIGHT && event->down) {
+        if (pad >= 0) {
+            panel->latched_pads ^= 1ull << pad;
+            synth_input_update_pad(s, pad);
+        } else if (button >= 0) {
+            s->latched_buttons ^= 1u << button;
+            synth_input_refresh_button(s, button);
+        }
+        return;
+    }
+    if (event->button != INPUT_BUTTON_LEFT) {
+        return;
+    }
+    if (!event->down) {
+        if (s->held_code) {
+            unsigned released = s->held_code - 1;
+            s->held_code = 0;
+            synth_input_update_pad(s, released);
+        }
+        if (s->held_button) {
+            unsigned released = s->held_button - 1;
+            s->held_button = 0;
+            synth_input_refresh_button(s, released);
+        }
+        if (s->gesture_active) {
+            s->gesture_active = false;
+            play_skin_rotary_release(play_skin);
+        }
+        return;
+    }
+    if (knob >= 0 || (encoder && abs(x - SYNTH_ENCODER_X) >= 10)) {
+        int center = encoder ? SYNTH_ENCODER_X :
+                     SYNTH_KNOB_X + (knob % 5) * SYNTH_KNOB_STEP_X;
+        s->gesture_active = true;
+        s->gesture_knob = knob;
+        s->gesture_steps = 0;
+        s->gesture_x = x;
+        s->gesture_y = y;
+        if (knob >= 0 && abs(x - center) < 8) {
+            synth_input_touch(s, knob);
+            play_skin_rotary(play_skin, knob, 1, true);
+        } else {
+            synth_input_rotate(s, knob, x < center ? -1 : 1);
+        }
+    } else if (pad >= 0) {
+        s->held_code = pad + 1;
+        synth_input_update_pad(s, pad);
+    } else if (button >= 0) {
+        s->held_button = button + 1;
+        s->button_sample_logs = 0;
+        synth_input_refresh_button(s, button);
+    }
+}
+
+static void synth_input_event(PlayRTMachine *s, InputEvent *event)
+{
+    switch (event->type) {
+    case INPUT_EVENT_KIND_KEY:
+        synth_input_key(s, event->u.key.data);
+        break;
+    case INPUT_EVENT_KIND_ABS:
+        synth_input_motion(s, event->u.abs.data);
+        break;
+    case INPUT_EVENT_KIND_BTN:
+        synth_input_button(s, event->u.btn.data);
+        break;
+    default:
+        break;
+    }
+}
+
 static void play_rt_input_event(DeviceState *dev, QemuConsole *src,
                                 InputEvent *event)
 {
     PlayRTMachine *s = (PlayRTMachine *)OBJECT(dev)->parent;
 
     if (s->synth_panel.ready_timer) {
-        if (event->type == INPUT_EVENT_KIND_KEY) {
-            InputKeyEvent *key = event->u.key.data;
-            int qcode = qemu_input_key_value_to_qcode(key->key);
-
-            /* The number row maps to the first ten pads for headless and
-             * keyboard testing. */
-            if (qcode >= Q_KEY_CODE_1 && qcode <= Q_KEY_CODE_0) {
-                unsigned index = qcode - Q_KEY_CODE_1;
-                uint8_t value = key->down ? 128 : 0;
-                SynthPanel *panel = &s->synth_panel;
-
-                if (panel->pads[index] != value) {
-                    panel->pads[index] = value;
-                    if (panel->ready) {
-                        synth_panel_signal(s);
-                    }
-                }
-            }
-        }
+        synth_input_event(s, event);
         return;
     }
 
@@ -4688,6 +4939,9 @@ static void play_rt_common_init(MachineState *machine, hwaddr image_base)
         memset(panel->boot.flash, 0xff, sizeof(panel->boot.flash));
         panel->boot.flash_status = 0x80;
         panel->spi.transfer = synth_panel_transfer;
+        panel->touch_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL,
+                                          synth_input_release_touch, s);
+        s->i2c[0].touch_present = s->i2c[1].touch_present = true;
         panel->ready_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL,
                                           synth_panel_power_on, s);
         memory_region_init_io(&panel->spi.mr, OBJECT(machine),
@@ -4732,7 +4986,13 @@ static void play_rt_common_init(MachineState *machine, hwaddr image_base)
     s->input_handler = qemu_input_handler_register(core, &play_rt_input_handler);
     qemu_input_handler_activate(s->input_handler);
     if (image_base == SYNTH_IMAGE_BASE) {
-        play_skin = play_skin_new(core, NULL, "SYNTH EMULATOR");
+        const char *path = getenv("PLAY_SYNTH_SKIN_PATH");
+        const char *local = "skin/synth-faceplate.rgb.zlib";
+
+        if (!path && g_file_test(local, G_FILE_TEST_IS_REGULAR)) {
+            path = local;
+        }
+        play_skin = play_skin_new_synth(core, path);
     } else if (getenv("PLAY_SKIN_PATH")) {
         play_skin = play_skin_new(core, getenv("PLAY_SKIN_PATH"),
                                   image_base == 0x60030000u ?
@@ -4810,6 +5070,7 @@ static void play_rt_finalize(Object *obj)
     timer_free(s->led_dma_timer);
     timer_free(s->usb1_host_timer);
     timer_free(s->synth_panel.ready_timer);
+    timer_free(s->synth_panel.touch_timer);
     timer_free(s->gpt1_compare_timer);
     g_free(s->lpspi3.eve_mem);
 }

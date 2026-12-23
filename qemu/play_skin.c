@@ -11,6 +11,7 @@
 #include "qemu/timer.h"
 #include "qemu/units.h"
 #include "play_skin.h"
+#include "synth-panel-layout.h"
 #include <math.h>
 #include <zlib.h>
 
@@ -54,6 +55,7 @@ struct PlaySkin {
     int rotary_direction;
     bool rotary_active;
     bool rotary_held;
+    bool synth;
     bool dirty;
     bool eve_dirty;
 };
@@ -374,6 +376,96 @@ static void play_skin_rotary_highlight(PlaySkin *s, uint32_t *dst, int stride)
     }
 }
 
+static void synth_skin_ring(uint32_t *dst, int stride, int x, int y, int radius)
+{
+    const uint32_t highlight = 0xffd6e1ed;
+    for (int dy = -radius; dy <= radius; dy++) {
+        for (int dx = -radius; dx <= radius; dx++) {
+            int distance = dx * dx + dy * dy;
+            if (distance <= radius * radius &&
+                distance >= (radius - 2) * (radius - 2)) {
+                dst[(y + dy) * stride + x + dx] = highlight;
+            }
+        }
+    }
+}
+
+static void synth_skin_update(PlaySkin *s, uint32_t *dst, int stride)
+{
+    for (int y = 0; y < SYNTH_PANEL_H; y++) {
+        memcpy(dst + y * stride, s->background_argb + y * SYNTH_PANEL_W,
+               SYNTH_PANEL_W * sizeof(*dst));
+    }
+    for (int y = 0; y < SYNTH_DISPLAY_H; y++) {
+        for (int x = 0; x < SYNTH_DISPLAY_W; x++) {
+            const uint8_t *p = &s->screen[
+                (y * EVE_H / SYNTH_DISPLAY_H * EVE_W +
+                 x * EVE_W / SYNTH_DISPLAY_W) * 3];
+            dst[(y + SYNTH_DISPLAY_Y) * stride + x + SYNTH_DISPLAY_X] =
+                0xff000000u | (uint32_t)p[0] << 16 |
+                (uint32_t)p[1] << 8 | p[2];
+        }
+    }
+    for (unsigned i = 0; i < SYNTH_PAD_ROWS * SYNTH_PAD_COLS; i++) {
+        const uint8_t *led = s->leds + i * 3;
+        if (!(led[0] || led[1] || led[2] || s->pad_active[i])) {
+            continue;
+        }
+        int x = SYNTH_PAD_X + (i % SYNTH_PAD_COLS) * SYNTH_PAD_STEP;
+        int y = SYNTH_PAD_Y + (i / SYNTH_PAD_COLS) * SYNTH_PAD_STEP;
+        for (int dy = 1; dy < SYNTH_PAD_SIZE - 1; dy++) {
+            for (int dx = 1; dx < SYNTH_PAD_SIZE - 1; dx++) {
+                int border = MIN(MIN(dx, SYNTH_PAD_SIZE - 1 - dx),
+                                 MIN(dy, SYNTH_PAD_SIZE - 1 - dy));
+                if ((dx < 5 || dx > SYNTH_PAD_SIZE - 6) &&
+                    (dy < 5 || dy > SYNTH_PAD_SIZE - 6)) {
+                    continue;
+                }
+                int rx = dx - SYNTH_PAD_SIZE / 2, ry = dy - SYNTH_PAD_SIZE / 2;
+                int gain = 100 - (rx * rx + ry * ry) / 72;
+                uint32_t pixel = 0xff000000u;
+                for (unsigned c = 0; c < 3; ++c) {
+                    unsigned value = 25 + s->display_lut[led[c]] * gain / 100;
+                    if (s->pad_active[i]) {
+                        value = border < 3 ? 245 : value + 32;
+                    }
+                    pixel |= MIN(255u, value) << ((2 - c) * 8);
+                }
+                dst[(y + dy) * stride + x + dx] = pixel;
+            }
+        }
+    }
+    for (unsigned i = 0; i < ARRAY_SIZE(synth_panel_buttons); i++) {
+        const SynthPanelBox *b = &synth_panel_buttons[i];
+        if (!s->button_active[i]) {
+            continue;
+        }
+        if (!b->w) {
+            synth_skin_ring(dst, stride, SYNTH_ENCODER_X, SYNTH_ENCODER_Y,
+                            SYNTH_ENCODER_RADIUS);
+            continue;
+        }
+        for (unsigned x = b->x + 7; x < b->x + b->w - 7; x++) {
+            dst[(b->y + 3) * stride + x] = 0xffd6e1edu;
+            dst[(b->y + b->h - 4) * stride + x] = 0xffd6e1edu;
+        }
+        for (unsigned y = b->y + 7; y < b->y + b->h - 7; y++) {
+            dst[y * stride + b->x + 3] = 0xffd6e1edu;
+            dst[y * stride + b->x + b->w - 4] = 0xffd6e1edu;
+        }
+    }
+    if (s->rotary_active) {
+        int knob = s->rotary_knob;
+        int x = knob < 0 ? SYNTH_ENCODER_X :
+                          SYNTH_KNOB_X + (knob % 5) * SYNTH_KNOB_STEP_X;
+        int y = knob < 0 ? SYNTH_ENCODER_Y :
+                          SYNTH_KNOB_Y + (knob / 5) * SYNTH_KNOB_STEP_Y;
+        synth_skin_ring(dst, stride, x, y,
+                        knob < 0 ? SYNTH_ENCODER_RADIUS : SYNTH_KNOB_RADIUS);
+    }
+    dpy_gfx_update(s->con, 0, 0, SYNTH_PANEL_W, SYNTH_PANEL_H);
+}
+
 static void play_skin_update(void *opaque)
 {
     PlaySkin *s = opaque;
@@ -386,6 +478,11 @@ static void play_skin_update(void *opaque)
     }
     uint8_t *base = surface_data(surface);
     int stride = surface_stride(surface) / 4;
+    if (s->synth && s->background_argb) {
+        synth_skin_update(s, (uint32_t *)base, stride);
+        s->dirty = false;
+        return;
+    }
     if (!s->background_argb) {
         uint32_t *dst = (uint32_t *)base;
         for (int y = 0; y < EVE_H * EVE_DISPLAY_SCALE; y++) {
@@ -490,23 +587,26 @@ static void play_skin_rotary_timeout(void *opaque)
     s->dirty = true;
 }
 
-PlaySkin *play_skin_new(DeviceState *owner, const char *path,
-                        const char *model_label)
+static PlaySkin *play_skin_create(DeviceState *owner, const char *path,
+                                  const char *model_label, bool synth)
 {
     g_autofree char *compressed = NULL;
     gsize size = 0;
+    unsigned width = synth ? SYNTH_PANEL_W : SKIN_W;
+    unsigned height = synth ? SYNTH_PANEL_H : SKIN_H;
     g_autoptr(GError) error = NULL;
     if (path &&
         (!g_file_get_contents(path, &compressed, &size, &error) || size < 16 ||
          memcmp(compressed, "PSKIN001", 8) ||
-         play_skin_word((uint8_t *)compressed + 8) != SKIN_W ||
-         play_skin_word((uint8_t *)compressed + 12) != SKIN_H)) {
+         play_skin_word((uint8_t *)compressed + 8) != width ||
+         play_skin_word((uint8_t *)compressed + 12) != height)) {
         error_report("Play skin: invalid faceplate %s: %s", path,
                      error ? error->message : "bad header");
         return NULL;
     }
     PlaySkin *s = g_new0(PlaySkin, 1);
     s->model_label = model_label;
+    s->synth = synth;
     s->rotary_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL,
                                    play_skin_rotary_timeout, s);
     /* The stock UI uses #111111 for its selected-row fill. Preserve black
@@ -533,10 +633,10 @@ PlaySkin *play_skin_new(DeviceState *owner, const char *path,
         s->dirty = true;
         return s;
     }
-    s->background = g_malloc(SKIN_W * SKIN_H * 3);
-    uLongf pixels = SKIN_W * SKIN_H * 3;
+    s->background = g_malloc(width * height * 3);
+    uLongf pixels = width * height * 3;
     if (uncompress(s->background, &pixels, (Bytef *)compressed + 16,
-                   size - 16) != Z_OK || pixels != SKIN_W * SKIN_H * 3) {
+                   size - 16) != Z_OK || pixels != width * height * 3) {
         error_report("Play skin: cannot decompress %s", path);
         g_free(s->background);
         g_free(s->ram_g);
@@ -544,21 +644,41 @@ PlaySkin *play_skin_new(DeviceState *owner, const char *path,
         g_free(s);
         return NULL;
     }
-    s->background_argb = g_malloc(SKIN_W * VIEW_H * sizeof(uint32_t));
-    for (int y = 0; y < VIEW_H; y++) {
-        const uint8_t *src = s->background +
-                             ((y + CROP_TOP) * SKIN_W) * 3;
-        for (int x = 0; x < SKIN_W; x++, src += 3) {
-            s->background_argb[y * SKIN_W + x] =
+    unsigned crop = synth ? 0 : CROP_TOP;
+    unsigned view_height = synth ? height : VIEW_H;
+    s->background_argb = g_malloc(width * view_height * sizeof(uint32_t));
+    for (unsigned y = 0; y < view_height; y++) {
+        const uint8_t *src = s->background + (y + crop) * width * 3;
+        for (unsigned x = 0; x < width; x++, src += 3) {
+            s->background_argb[y * width + x] =
                 0xff000000u | src[0] << 16 | src[1] << 8 | src[2];
         }
     }
     g_free(s->background);
     s->background = NULL;
     s->con = graphic_console_init(owner, 0, &play_skin_ops, s);
-    qemu_console_resize(s->con, SKIN_W, VIEW_H);
+    qemu_console_resize(s->con, width, view_height);
     s->dirty = true;
     return s;
+}
+
+PlaySkin *play_skin_new(DeviceState *owner, const char *path,
+                        const char *model_label)
+{
+    return play_skin_create(owner, path, model_label, false);
+}
+
+PlaySkin *play_skin_new_synth(DeviceState *owner, const char *path)
+{
+    return play_skin_create(owner, path, "SYNTH EMULATOR", true);
+}
+
+void play_skin_synth_led(PlaySkin *s, unsigned pad, const uint8_t rgb[3])
+{
+    if (s && s->synth && pad < SYNTH_PAD_ROWS * SYNTH_PAD_COLS) {
+        memcpy(s->leds + pad * 3, rgb, 3);
+        s->dirty = true;
+    }
 }
 
 void play_skin_eve_swap(PlaySkin *s, const uint8_t *mem, unsigned dl_bytes)

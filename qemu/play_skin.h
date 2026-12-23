@@ -25,6 +25,8 @@ static inline unsigned play_rom_font_width(unsigned handle)
 
 PlaySkin *play_skin_new(DeviceState *owner, const char *path,
                         const char *model_label);
+PlaySkin *play_skin_new_synth(DeviceState *owner, const char *path);
+void play_skin_synth_led(PlaySkin *skin, unsigned pad, const uint8_t rgb[3]);
 void play_skin_eve_swap(PlaySkin *skin, const uint8_t *mem, unsigned dl_bytes);
 void play_skin_set_font(PlaySkin *skin, unsigned handle, unsigned source,
                         unsigned fmt, unsigned stride, unsigned width,

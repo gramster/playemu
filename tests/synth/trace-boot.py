@@ -4,6 +4,7 @@
 import argparse
 import json
 import os
+import re
 import struct
 import subprocess
 import tempfile
@@ -32,6 +33,22 @@ def qmp(proc, operation, **arguments):
 
 def monitor(proc, command):
     return qmp(proc, "human-monitor-command", **{"command-line": command}).strip()
+
+
+def panel_geometry():
+    header = (ROOT / "qemu/synth-panel-layout.h").read_text()
+    return {name: int(value) for name, value in
+            re.findall(r"^#define SYNTH_(\w+) (\d+)$", header, re.M)}
+
+
+def pointer(proc, geometry, x, y, event="left", down=True):
+    axes = (("x", x, geometry["PANEL_W"]), ("y", y, geometry["PANEL_H"]))
+    events = [
+        {"type": "abs", "data": {"axis": axis, "value": round(value * 32767 / (extent - 1))}}
+        for axis, value, extent in axes
+    ]
+    events.append({"type": "btn", "data": {"button": event, "down": down}})
+    qmp(proc, "input-send-event", events=events)
 
 
 def check_audio(path, idle_end, pad_end):
@@ -68,8 +85,10 @@ def main():
     print(f"Trace directory {output}", flush=True)
     log = output / "qemu.log"
     audio = output / "pads.wav"
+    geometry = panel_geometry()
     env = {
-        **os.environ, "PLAY_EVE_SNAPSHOT": str(output / "synth"),
+        **os.environ,
+        "PLAY_SYNTH_SKIN_PATH": str(ROOT / "skin/synth-faceplate.rgb.zlib"), "PLAY_EVE_SNAPSHOT": str(output / "synth"),
         "PLAY_EVE_SNAPSHOT_MAX": "0", "PLAY_EVE_SNAPSHOT_LATEST": "1",
     }
     cmd = [
@@ -101,15 +120,46 @@ def main():
             idle_end = audio.stat().st_size
             with log.open() as trace:
                 trace.seek(0, os.SEEK_END)
-                monitor(proc, "sendkey 1 800")
-                time.sleep(1.1)
+                x = geometry["PAD_X"] + geometry["PAD_SIZE"] // 2
+                y = geometry["PAD_Y"] + geometry["PAD_SIZE"] // 2
+                pointer(proc, geometry, x, y)
+                time.sleep(0.8)
+                pointer(proc, geometry, x, y, down=False)
+                time.sleep(0.3)
                 pad_end = audio.stat().st_size
                 packets = sum("synth.panel: returned 60 pad states" in line for line in trace)
             if packets < 2:
                 raise RuntimeError("the running application did not read both pad transitions")
             if not (output / "synth.latest.peve").is_file():
                 raise RuntimeError("no display snapshot generated")
-            print("Verified application loop, live pad reads, and EVE frame capture.")
+            qmp(proc, "screendump", filename=str(output / "faceplate.ppm"))
+
+            with log.open() as trace:
+                trace.seek(0, os.SEEK_END)
+                # Exercise a pad across the grid, a parameter knob, the large
+                # encoder and the Filter button. Let the guest scan each turn.
+                last_x = x + (geometry["PAD_COLS"] - 1) * geometry["PAD_STEP"]
+                last_y = y + (geometry["PAD_ROWS"] - 1) * geometry["PAD_STEP"]
+                pointer(proc, geometry, last_x, last_y)
+                time.sleep(0.15)
+                pointer(proc, geometry, last_x, last_y, down=False)
+                pointer(proc, geometry, geometry["KNOB_X"] + 2 * geometry["KNOB_STEP_X"],
+                        geometry["KNOB_Y"], event="wheel-up")
+                time.sleep(0.25)
+                pointer(proc, geometry, geometry["ENCODER_X"], geometry["ENCODER_Y"],
+                        event="wheel-up")
+                time.sleep(0.25)
+                pointer(proc, geometry, 1130, 127)
+                time.sleep(0.25)
+                pointer(proc, geometry, 1130, 127, down=False)
+                time.sleep(0.35)
+                events = trace.read()
+            for marker in ("synth.input: pad 59 = 128", "synth.input: pad 59 = 0",
+                           "play-rt.adc1: knob 2 axis", "play-rt.enc1: rotated",
+                           "active button channel 2, mux code 4"):
+                if marker not in events:
+                    raise RuntimeError(f"missing panel input {marker!r}")
+            print("Verified live mouse pads, parameter knob, encoder, Filter button, and faceplate.")
             qmp(proc, "quit")
         finally:
             if proc.poll() is None:

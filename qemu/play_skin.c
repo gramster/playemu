@@ -392,15 +392,15 @@ static void synth_skin_ring(uint32_t *dst, int stride, int x, int y, int radius)
 
 static void synth_skin_update(PlaySkin *s, uint32_t *dst, int stride)
 {
+    QEMU_BUILD_BUG_ON(SYNTH_DISPLAY_W != EVE_W || SYNTH_DISPLAY_H != EVE_H);
+
     for (int y = 0; y < SYNTH_PANEL_H; y++) {
         memcpy(dst + y * stride, s->background_argb + y * SYNTH_PANEL_W,
                SYNTH_PANEL_W * sizeof(*dst));
     }
     for (int y = 0; y < SYNTH_DISPLAY_H; y++) {
         for (int x = 0; x < SYNTH_DISPLAY_W; x++) {
-            const uint8_t *p = &s->screen[
-                (y * EVE_H / SYNTH_DISPLAY_H * EVE_W +
-                 x * EVE_W / SYNTH_DISPLAY_W) * 3];
+            const uint8_t *p = &s->screen[(y * EVE_W + x) * 3];
             dst[(y + SYNTH_DISPLAY_Y) * stride + x + SYNTH_DISPLAY_X] =
                 0xff000000u | (uint32_t)p[0] << 16 |
                 (uint32_t)p[1] << 8 | p[2];

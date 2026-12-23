@@ -60,7 +60,7 @@ text("Multi-engine Polyphonic Synthesizer", 742, 51, 14, 0xbbc6d1)
 let dx = g("DISPLAY_X"), dy = g("DISPLAY_Y"), dw = g("DISPLAY_W"), dh = g("DISPLAY_H")
 rounded(box(dx - 7, dy - 7, dw + 14, dh + 14), 6, 0x0b0d10, 0x535b65)
 rounded(box(dx, dy, dw, dh), 0, 0x000000)
-rounded(box(624, 94, 1, 274), 0, 0x4b535e)
+rounded(box(g("KNOB_X") + 1.5 * g("KNOB_STEP_X"), 94, 1, 274), 0, 0x4b535e)
 
 func knob(_ x: CGFloat, _ y: CGFloat, _ r: CGFloat) {
     rounded(box(x - r - 3, y - r + 1, 2*r + 6, 2*r + 6), r + 3, 0x101317)

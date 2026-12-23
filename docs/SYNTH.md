@@ -28,7 +28,7 @@ PLAY_AUDIO_PREFILL=8192 .qemu-src/build/qemu-system-arm \
 
 On Linux, use `-display sdl` and replace `coreaudio` with `pa`. That host configuration has yet to be verified for Synth. The stock image programs the virtual grid at startup. The progress display can take about a minute on the tested Mac. The SD overlay keeps the base card image read-only from the guest's perspective, and changes are discarded when QEMU exits.
 
-On macOS, the window opens at the largest size that fits the visible desktop. Resize it from the edge or use Control–Command–F for fullscreen. The pointer remains visible and can leave the window normally.
+On macOS, the window opens at the largest whole-number scale that fits the visible desktop. Drag an edge to snap to another scale, or press Control–Command–F for fullscreen. The native 320 × 240 LCD and the rest of the faceplate scale together in Mac backing pixels. On a desktop too small for 1×, the window fits available space. The pointer remains visible and can leave the window normally.
 
 ## Controls
 

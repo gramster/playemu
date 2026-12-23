@@ -42,7 +42,16 @@ done
 for patch in \
     "$here/qemu-patches/0001-coreaudio-multichannel-and-sample-rate.patch" \
     "$here/qemu-patches/0002-cocoa-fullscreen-fit.patch" \
-    "$here/qemu-patches/0003-cocoa-synth-panel.patch"; do
+    "$here/qemu-patches/0003-cocoa-synth-panel.patch" \
+    "$here/qemu-patches/0004-cocoa-synth-integer-scale.patch"; do
+    case "$patch" in
+        */0002-cocoa-fullscreen-fit.patch|*/0003-cocoa-synth-panel.patch)
+            if git -C "$dest" apply --reverse --check \
+                "$here/qemu-patches/0004-cocoa-synth-integer-scale.patch" 2>/dev/null; then
+                continue
+            fi
+            ;;
+    esac
     # The Synth patch extends the Play Cocoa block, so its presence also
     # means the preceding Cocoa patch is in place.
     if [[ "$patch" == */0002-cocoa-fullscreen-fit.patch ]] &&

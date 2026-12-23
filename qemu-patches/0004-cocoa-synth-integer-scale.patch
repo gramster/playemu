@@ -1,0 +1,87 @@
+diff --git a/ui/cocoa.m b/ui/cocoa.m
+--- a/ui/cocoa.m
++++ b/ui/cocoa.m
+@@ -329,6 +329,7 @@
+ - (void) setFullGrab:(id)sender;
+ - (void) handleMonitorInput:(NSEvent *)event;
+ - (void) queuePanelPosition:(NSEvent *)event;
++- (NSSize) snapSynthWindowFrame:(NSSize)frame;
+ - (bool) handleEvent:(NSEvent *)event;
+ - (bool) handleEventLocked:(NSEvent *)event;
+ - (void) notifyMouseModeChange;
+@@ -638,6 +639,38 @@
+                       screen.height * scale / backing);
+ }
+
++- (NSSize) synthAvailableSize
++{
++    NSWindow *window = [self window];
++    NSSize area = [[window screen] visibleFrame].size;
++    NSRect available = NSMakeRect(0, 0, area.width, area.height);
++    return [window contentRectForFrameRect:NSInsetRect(available, 18, 18)].size;
++}
++
++- (NSSize) snapSynthWindowFrame:(NSSize)frame
++{
++    NSWindow *window = [self window];
++    if ([window styleMask] & NSWindowStyleMaskFullScreen) {
++        return frame;
++    }
++    CGFloat backing = [window backingScaleFactor];
++    NSSize area = [self synthAvailableSize];
++    NSInteger maximum = (NSInteger)MIN(area.width * backing / screen.width,
++                                       area.height * backing / screen.height);
++    if (maximum < 1) {
++        return frame;
++    }
++
++    NSRect proposed = [window contentRectForFrameRect:
++        NSMakeRect(0, 0, frame.width, frame.height)];
++    CGFloat ratio = MIN(proposed.size.width * backing / screen.width,
++                        proposed.size.height * backing / screen.height);
++    NSInteger scale = CLAMP((NSInteger)round(ratio), 1, maximum);
++    NSRect content = NSMakeRect(0, 0, screen.width * scale / backing,
++                               screen.height * scale / backing);
++    return [window frameRectForContentRect:content].size;
++}
++
+ - (void) resizeWindow
+ {
+     [[self window] setContentAspectRatio:NSMakeSize(screen.width, screen.height)];
+@@ -650,11 +683,9 @@
+             [[window screen] visibleFrame].size;
+         if (cocoa_synth_panel) {
+             if (!fullscreen) {
+-                NSRect available = NSMakeRect(0, 0, area.width, area.height);
+-                area = [window contentRectForFrameRect:
+-                    NSInsetRect(available, 18, 18)].size;
++                area = [self synthAvailableSize];
+             }
+-            [window setContentSize:[self fixAspectRatio:area]];
++            [window setContentSize:[self playSkinSizeForArea:area]];
+         } else {
+             if (!fullscreen) {
+                 area.width = MAX(1, area.width - 80);
+@@ -1470,6 +1501,9 @@
+
+ - (void)windowDidChangeScreen:(NSNotification *)notification
+ {
++    if (cocoa_synth_panel) {
++        [cocoaView resizeWindow];
++    }
+     [cocoaView updateUIInfo];
+ }
+
+@@ -1487,6 +1521,12 @@
+ {
+     [cocoaView resizeWindow];
+     [cocoaView ungrabMouse];
++}
++
++- (NSSize)windowWillResize:(NSWindow *)window toSize:(NSSize)frameSize
++{
++    return cocoa_synth_panel ? [cocoaView snapSynthWindowFrame:frameSize] :
++                              frameSize;
+ }
+
+ - (void)windowDidResize:(NSNotification *)notification

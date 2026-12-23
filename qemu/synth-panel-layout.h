@@ -22,6 +22,7 @@
 #define SYNTH_ENCODER_X 78
 #define SYNTH_ENCODER_Y 382
 #define SYNTH_ENCODER_RADIUS 30
+#define SYNTH_ENCODER_PUSH_HALF_WIDTH 10
 
 /* Shared by the native renderer, input hit testing, and artwork generator. */
 #define SYNTH_PANEL_BUTTONS(X) \

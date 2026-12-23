@@ -376,15 +376,17 @@ static void play_skin_rotary_highlight(PlaySkin *s, uint32_t *dst, int stride)
     }
 }
 
-static void synth_skin_ring(uint32_t *dst, int stride, int x, int y, int radius)
+static void synth_skin_knob_highlight(uint32_t *dst, int stride, int x, int y,
+                                      int radius, int left, int right)
 {
-    const uint32_t highlight = 0xffd6e1ed;
     for (int dy = -radius; dy <= radius; dy++) {
-        for (int dx = -radius; dx <= radius; dx++) {
-            int distance = dx * dx + dy * dy;
-            if (distance <= radius * radius &&
-                distance >= (radius - 2) * (radius - 2)) {
-                dst[(y + dy) * stride + x + dx] = highlight;
+        for (int dx = left; dx <= right; dx++) {
+            if (dx * dx + dy * dy <= radius * radius) {
+                uint32_t *pixel = &dst[(y + dy) * stride + x + dx];
+                unsigned r = (((*pixel >> 16) & 255) * 2 + 232 * 3) / 5;
+                unsigned g = (((*pixel >> 8) & 255) * 2 + 134 * 3) / 5;
+                unsigned b = ((*pixel & 255) * 2 + 69 * 3) / 5;
+                *pixel = 0xff000000u | r << 16 | g << 8 | b;
             }
         }
     }
@@ -441,8 +443,10 @@ static void synth_skin_update(PlaySkin *s, uint32_t *dst, int stride)
             continue;
         }
         if (!b->w) {
-            synth_skin_ring(dst, stride, SYNTH_ENCODER_X, SYNTH_ENCODER_Y,
-                            SYNTH_ENCODER_RADIUS);
+            synth_skin_knob_highlight(dst, stride, SYNTH_ENCODER_X,
+                                      SYNTH_ENCODER_Y, SYNTH_ENCODER_RADIUS - 3,
+                                      1 - SYNTH_ENCODER_PUSH_HALF_WIDTH,
+                                      SYNTH_ENCODER_PUSH_HALF_WIDTH - 1);
             continue;
         }
         for (unsigned x = b->x + 7; x < b->x + b->w - 7; x++) {
@@ -460,8 +464,11 @@ static void synth_skin_update(PlaySkin *s, uint32_t *dst, int stride)
                           SYNTH_KNOB_X + (knob % 5) * SYNTH_KNOB_STEP_X;
         int y = knob < 0 ? SYNTH_ENCODER_Y :
                           SYNTH_KNOB_Y + (knob / 5) * SYNTH_KNOB_STEP_Y;
-        synth_skin_ring(dst, stride, x, y,
-                        knob < 0 ? SYNTH_ENCODER_RADIUS : SYNTH_KNOB_RADIUS);
+        int radius = (knob < 0 ? SYNTH_ENCODER_RADIUS : SYNTH_KNOB_RADIUS) - 3;
+        int split = knob < 0 ? SYNTH_ENCODER_PUSH_HALF_WIDTH : 1;
+        int left = s->rotary_direction < 0 ? -radius : split;
+        int right = s->rotary_direction < 0 ? -split : radius;
+        synth_skin_knob_highlight(dst, stride, x, y, radius, left, right);
     }
     dpy_gfx_update(s->con, 0, 0, SYNTH_PANEL_W, SYNTH_PANEL_H);
 }

@@ -170,6 +170,11 @@ static bool play_panel_rotary_at(int x, int y, int *knob, int *direction)
     return true;
 }
 
+static int play_rotary_drag_steps(int x, int y, int start_x, int start_y)
+{
+    return 1 + MAX(abs(x - start_x), abs(y - start_y)) / 18;
+}
+
 static bool play_panel_pad_at(int x, int y, unsigned *bus, uint8_t *code)
 {
     int sx = x * 3 / 2;
@@ -465,8 +470,6 @@ typedef struct SynthPanel {
     QEMUTimer *knob_timer;
     int pending_knob;
     int pending_steps;
-    bool horizontal_drag;
-    bool drag_axis_selected;
     bool ready;
 } SynthPanel;
 
@@ -2292,8 +2295,8 @@ static void play_k66_input_event(DeviceState *dev, QemuConsole *src,
             s->pointer_y = value;
         }
         if (s->gesture_active) {
-            int target = 1 + MAX(abs(s->pointer_x - s->gesture_x),
-                             abs(s->pointer_y - s->gesture_y)) / 18;
+            int target = play_rotary_drag_steps(s->pointer_x, s->pointer_y,
+                                                s->gesture_x, s->gesture_y);
             int remaining = MIN(16, target - s->gesture_steps);
             while (remaining-- > 0) {
                 play_k66_rotate(s, s->gesture_knob, s->gesture_direction);
@@ -4321,24 +4324,14 @@ static void synth_input_motion(PlayRTMachine *s, InputMoveEvent *move)
 
 static void synth_input_drag(PlayRTMachine *s)
 {
-    SynthPanel *panel = &s->synth_panel;
-
     if (!s->gesture_active) {
         return;
     }
-    int vertical = s->gesture_y - s->pointer_y;
-    int horizontal = s->pointer_x - s->gesture_x;
-    if (!panel->drag_axis_selected) {
-        if (MAX(abs(horizontal), abs(vertical)) < 12) {
-            return;
-        }
-        panel->horizontal_drag = abs(horizontal) > abs(vertical);
-        panel->drag_axis_selected = true;
-    }
-    int target = (panel->horizontal_drag ? horizontal : vertical) / 12;
+    int target = play_rotary_drag_steps(s->pointer_x, s->pointer_y,
+                                        s->gesture_x, s->gesture_y);
     int steps = target - s->gesture_steps;
-    if (steps) {
-        synth_input_rotate(s, s->gesture_knob, steps);
+    if (steps > 0) {
+        synth_input_rotate(s, s->gesture_knob, steps * s->gesture_direction);
         s->gesture_steps = target;
     }
 }
@@ -4352,6 +4345,8 @@ static void synth_input_button(PlayRTMachine *s, InputBtnEvent *event)
     int knob = synth_input_knob_at(x, y);
     bool encoder = synth_input_in_circle(x, y, SYNTH_ENCODER_X,
                                         SYNTH_ENCODER_Y, SYNTH_ENCODER_RADIUS);
+    bool encoder_push = encoder &&
+                        abs(x - SYNTH_ENCODER_X) < SYNTH_ENCODER_PUSH_HALF_WIDTH;
     int button = encoder ? 6 : synth_input_button_at(x, y);
 
     if (px >= 0 && py >= 0 && px / SYNTH_PAD_STEP < SYNTH_PAD_COLS &&
@@ -4397,24 +4392,19 @@ static void synth_input_button(PlayRTMachine *s, InputBtnEvent *event)
         }
         return;
     }
-    if (knob >= 0 || (encoder && abs(x - SYNTH_ENCODER_X) >= 10)) {
+    if (knob >= 0 || (encoder && !encoder_push)) {
         int center = encoder ? SYNTH_ENCODER_X :
                      SYNTH_KNOB_X + (knob % 5) * SYNTH_KNOB_STEP_X;
         s->gesture_active = true;
         s->gesture_knob = knob;
-        s->gesture_steps = 0;
-        panel->drag_axis_selected = false;
+        s->gesture_steps = 1;
+        s->gesture_direction = x < center ? -1 : 1;
         if (panel->pending_knob != knob) {
             panel->pending_steps = 0;
         }
         s->gesture_x = x;
         s->gesture_y = y;
-        if (knob >= 0 && abs(x - center) < 8) {
-            synth_input_touch(s, knob);
-            play_skin_rotary(play_skin, knob, 1, true);
-        } else {
-            synth_input_rotate(s, knob, x < center ? -1 : 1);
-        }
+        synth_input_rotate(s, knob, s->gesture_direction);
     } else if (pad >= 0) {
         s->held_code = pad + 1;
         synth_input_update_pad(s, pad);
@@ -4513,8 +4503,8 @@ static void play_rt_input_event(DeviceState *dev, QemuConsole *src,
             s->pointer_y = value;
         }
         if (s->gesture_active) {
-            int target = 1 + MAX(abs(s->pointer_x - s->gesture_x),
-                             abs(s->pointer_y - s->gesture_y)) / 18;
+            int target = play_rotary_drag_steps(s->pointer_x, s->pointer_y,
+                                                s->gesture_x, s->gesture_y);
             int remaining = MIN(16, target - s->gesture_steps);
             while (remaining-- > 0) {
                 play_rt_rotate(s, s->gesture_knob, s->gesture_direction);

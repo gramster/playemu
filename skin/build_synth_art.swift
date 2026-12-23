@@ -72,13 +72,19 @@ for row in 0..<3 {
     for col in 0..<5 {
         let x = g("KNOB_X") + CGFloat(col) * g("KNOB_STEP_X")
         let y = g("KNOB_Y") + CGFloat(row) * g("KNOB_STEP_Y")
-        knob(x, y, g("KNOB_RADIUS"))
+        let radius = g("KNOB_RADIUS")
+        knob(x, y, radius)
+        rounded(box(x - 0.5, y - radius + 4, 1, 2 * radius - 8), 0, 0x85919d)
         if col < 2 {
             text(col == 0 ? left[row] : "C\(row + 1)", x, y + 31, 14, 0xc5cfd8, centered: true)
         }
     }
 }
-knob(g("ENCODER_X"), g("ENCODER_Y"), g("ENCODER_RADIUS"))
+let encoderX = g("ENCODER_X"), encoderY = g("ENCODER_Y")
+let encoderRadius = g("ENCODER_RADIUS"), pushHalf = g("ENCODER_PUSH_HALF_WIDTH")
+knob(encoderX, encoderY, encoderRadius)
+rounded(box(encoderX - pushHalf, encoderY - encoderRadius + 5, 2 * pushHalf,
+            2 * encoderRadius - 10), 4, 0x343c46, 0x85919d)
 for button in captures(#"X\((\d+), (\d+), (\d+), (\d+), "([^"]*)", "([^"]*)"\)"#) {
     let n = button.prefix(4).map { CGFloat(Int($0)!) }
     let (x, y, w, h) = (n[0], n[1], n[2], n[3])

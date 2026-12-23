@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import math
 import os
 import re
 import struct
@@ -52,26 +53,71 @@ def pointer(proc, geometry, x, y, event="left", down=True):
     qmp(proc, "input-send-event", events=events)
 
 
-def check_encoder_drag(proc, geometry):
-    x = geometry["ENCODER_X"] + 12
-    y = geometry["ENCODER_Y"]
+def check_screen_encoder(proc, geometry):
+    center, y = geometry["ENCODER_X"], geometry["ENCODER_Y"]
+    push_half = geometry["ENCODER_PUSH_HALF_WIDTH"]
 
     def position():
         return int(monitor(proc, "xp /1hx 0x403c8010").split()[-1], 16)
 
-    start = position()
-    pointer(proc, geometry, x, y)
-    pointer(proc, geometry, x - 10, y - 25, event=None)
-    # Once the gesture selects vertical, crossing the diagonal must not
-    # reverse the turn. Apply the final coordinates on mouse-up as well.
-    pointer(proc, geometry, x - 50, y - 25, event=None)
-    pointer(proc, geometry, x - 52, y - 37, down=False)
-    if (position() - start) & 0xffff != 16:
-        raise RuntimeError("expected four clockwise screen encoder steps")
+    def expect_turn(start, detents):
+        actual = (position() - start) & 0xffff
+        if actual != (detents * 4) & 0xffff:
+            raise RuntimeError(f"screen encoder expected {detents} detents, count changed by {actual:#x}")
 
-    pointer(proc, geometry, x - 12, y, event="wheel-down")
-    if (position() - start) & 0xffff != 12:
-        raise RuntimeError("screen encoder failed to reverse on scroll")
+    for direction in (-1, 1):
+        x = center + direction * (push_half + 4)
+        start = position()
+        pointer(proc, geometry, x, y)
+        pointer(proc, geometry, x, y, down=False)
+        expect_turn(start, direction)
+
+        start = position()
+        pointer(proc, geometry, x, y)
+        # Cross onto the opposite half, then move back to the press point.
+        # Further movement should keep the direction set on mouse-down.
+        pointer(proc, geometry, x - direction * 37, y, event=None)
+        expect_turn(start, 3 * direction)
+        pointer(proc, geometry, x, y, event=None)
+        expect_turn(start, 3 * direction)
+        pointer(proc, geometry, x, y + 56, down=False)
+        expect_turn(start, 4 * direction)
+
+    start = position()
+    pointer(proc, geometry, center, y)
+    time.sleep(0.15)
+    pointer(proc, geometry, center, y, down=False)
+    expect_turn(start, 0)
+    pointer(proc, geometry, center, y, event="wheel-up")
+    pointer(proc, geometry, center, y, event="wheel-up", down=False)
+    expect_turn(start, 1)
+
+
+def check_parameter_knob(proc, geometry, trace):
+    center = geometry["KNOB_X"] + 2 * geometry["KNOB_STEP_X"]
+    y = geometry["KNOB_Y"]
+
+    def check_samples(phases):
+        time.sleep(0.16)
+        samples = set(map(int, re.findall(r"play-rt.adc1: knob 2 axis 0 raw (\d+)", trace.read())))
+        # The emulated ADC starts at phase 1 and moves four phase units per step.
+        expected = {round(2047.5 - 1850 * math.cos(2 * math.pi * phase / 128)) for phase in phases}
+        if not expected.issubset(samples):
+            raise RuntimeError(f"parameter knob samples {sorted(samples)}, expected {sorted(expected)}")
+
+    # Two pixels from the center must work on either half.
+    for direction, phase in [(-1, -3), (1, 1)]:
+        x = center + direction * 2
+        trace.seek(0, os.SEEK_END)
+        pointer(proc, geometry, x, y)
+        pointer(proc, geometry, x, y, down=False)
+        check_samples([phase])
+
+    trace.seek(0, os.SEEK_END)
+    x = center + 2
+    pointer(proc, geometry, x, y)
+    pointer(proc, geometry, x - 56, y, down=False)
+    check_samples([5, 9, 13, 17])
 
 
 def check_audio(path, idle_end, pad_end):
@@ -158,37 +204,26 @@ def main():
             qmp(proc, "screendump", filename=str(output / "faceplate.ppm"))
 
             with log.open() as trace:
+                check_parameter_knob(proc, geometry, trace)
                 trace.seek(0, os.SEEK_END)
-                # Exercise a pad across the grid, a parameter knob, the large
-                # encoder and the Filter button. Let the guest scan each turn.
+                # Exercise a pad across the grid, the screen encoder and Filter.
+                # Let the guest scan each button and pad press.
                 last_x = x + (geometry["PAD_COLS"] - 1) * geometry["PAD_STEP"]
                 last_y = y + (geometry["PAD_ROWS"] - 1) * geometry["PAD_STEP"]
                 pointer(proc, geometry, last_x, last_y)
                 time.sleep(0.15)
                 pointer(proc, geometry, last_x, last_y, down=False)
-                knob_x = geometry["KNOB_X"] + 2 * geometry["KNOB_STEP_X"]
-                knob_y = geometry["KNOB_Y"]
-                pointer(proc, geometry, knob_x, knob_y)
-                pointer(proc, geometry, knob_x, knob_y - 72, down=False)
-                time.sleep(0.25)
-                check_encoder_drag(proc, geometry)
-                pointer(proc, geometry, geometry["ENCODER_X"], geometry["ENCODER_Y"],
-                        event="wheel-up")
-                time.sleep(0.25)
+                check_screen_encoder(proc, geometry)
                 pointer(proc, geometry, 1130, 127)
                 time.sleep(0.25)
                 pointer(proc, geometry, 1130, 127, down=False)
                 time.sleep(0.35)
                 events = trace.read()
             for marker in ("synth.input: pad 59 = 128", "synth.input: pad 59 = 0",
-                           "play-rt.adc1: knob 2 axis", "play-rt.enc1: rotated",
-                           "active button channel 2, mux code 4"):
+                           "active button channel 6", "active button channel 2, mux code 4"):
                 if marker not in events:
                     raise RuntimeError(f"missing panel input {marker!r}")
-            samples = set(re.findall(r"play-rt.adc1: knob 2 axis 0 raw (\d+)", events))
-            if len(samples) < 4:
-                raise RuntimeError("the ADC scan missed the intermediate knob angles")
-            print("Verified pads, paced parameter drag, screen encoder direction, Filter button, and faceplate.")
+            print("Verified pads, encoder clicks and drags, screen encoder push, Filter button, and faceplate.")
             qmp(proc, "quit")
         finally:
             if proc.poll() is None:

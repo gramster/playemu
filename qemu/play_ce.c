@@ -1084,15 +1084,12 @@ static void play_eve_process_cmd(uint8_t *mem, uint16_t *read_pos,
                     }
                 }
             }
-            if (!needed) {
-                return;
-            }
             break;
         }
         default:
             break;
         }
-        if (available < needed) {
+        if (!needed || available < needed) {
             break;
         }
         *read_pos = (*read_pos + 4) & 0xfff;
@@ -3598,7 +3595,21 @@ static void play_rt_eve_write(PlayRTLPSPI *spi, uint32_t addr, uint8_t byte)
     if (spi->eve_swap_timer && addr == 0x302070 && spi->eve_mem[addr] != byte) {
         spi->eve_scanout_origin = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     }
+    uint8_t old_byte = spi->eve_mem[addr];
     spi->eve_mem[addr] = byte;
+    if (spi->eve_swap_timer && addr == 0x302020 && ((old_byte ^ byte) & 1)) {
+        /* REG_CPURESET bit 0 holds the coprocessor while the host resets
+         * the command pointers. Cancel any swap from the previous list. */
+        if (byte & 1) {
+            timer_del(spi->eve_swap_timer);
+            spi->eve_mem[0x302054] = 0;
+            spi->eve_dl_offset = 0;
+            stl_le_p(spi->eve_mem + 0x302100, 0);
+        } else {
+            spi->eve_cmd_read = lduw_le_p(spi->eve_mem + 0x3020f8) & 0xffc;
+            play_rt_eve_consume(spi);
+        }
+    }
     if (addr == 0x302054 && byte) { /* REG_DLSWAP */
         if (byte == 2 && spi->eve_swap_timer && synth_eve_queue_swap(spi, 8 * KiB)) {
             return;
@@ -3625,7 +3636,8 @@ static void play_rt_eve_write(PlayRTLPSPI *spi, uint32_t addr, uint8_t byte)
                           play_eve_dl_word(spi->eve_mem + 0x8000, 0),
                           play_eve_dl_word(spi->eve_mem + 0x8000, 1));
         }
-        if (addr == 0x3020ff) {
+        if (addr == 0x3020ff &&
+            (!spi->eve_swap_timer || !(spi->eve_mem[0x302020] & 1))) {
             play_rt_eve_consume(spi);
         }
     }
@@ -3651,7 +3663,14 @@ static uint8_t play_rt_eve_transfer(PlayRTLPSPI *spi, uint8_t byte)
     } else if (index == 2) {
         spi->transaction_addr |= byte;
     } else if (spi->transaction_write) {
-        play_rt_eve_write(spi, spi->transaction_addr + index - 3, byte);
+        uint32_t addr = spi->transaction_addr + index - 3;
+
+        /* FT81x wraps a write burst that starts inside the 4 KiB RAM_CMD. */
+        if (spi->transaction_addr >= 0x308000 &&
+            spi->transaction_addr < 0x309000) {
+            addr = 0x308000 + (addr & 0xfff);
+        }
+        play_rt_eve_write(spi, addr, byte);
     } else if (index >= 4) {
         uint32_t addr = spi->transaction_addr + index - 4;
 

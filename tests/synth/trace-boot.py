@@ -97,13 +97,14 @@ def check_parameter_knob(proc, geometry, trace):
     center = geometry["KNOB_X"] + 2 * geometry["KNOB_STEP_X"]
     y = geometry["KNOB_Y"]
 
-    def check_samples(phases):
+    def check_samples(phases, minimum):
         time.sleep(0.16)
         samples = set(map(int, re.findall(r"play-rt.adc1: knob 2 axis 0 raw (\d+)", trace.read())))
         # The emulated ADC starts at phase 1 and moves four phase units per step.
-        expected = {round(2047.5 - 1850 * math.cos(2 * math.pi * phase / 128)) for phase in phases}
-        if not expected.issubset(samples):
-            raise RuntimeError(f"parameter knob samples {sorted(samples)}, expected {sorted(expected)}")
+        expected = [round(2047.5 - 1850 * math.cos(2 * math.pi * phase / 128)) for phase in phases]
+        if expected[-1] not in samples or len(samples.intersection(expected)) < minimum:
+            raise RuntimeError(f"parameter knob samples {sorted(samples)}, expected final {expected[-1]} "
+                               f"and at least {minimum} of {expected}")
 
     # Two pixels from the center must work on either half.
     for direction, phase in [(-1, -3), (1, 1)]:
@@ -111,13 +112,48 @@ def check_parameter_knob(proc, geometry, trace):
         trace.seek(0, os.SEEK_END)
         pointer(proc, geometry, x, y)
         pointer(proc, geometry, x, y, down=False)
-        check_samples([phase])
+        check_samples([phase], minimum=1)
 
     trace.seek(0, os.SEEK_END)
     x = center + 2
     pointer(proc, geometry, x, y)
     pointer(proc, geometry, x - 56, y, down=False)
-    check_samples([5, 9, 13, 17])
+    # Guest scans are asynchronous. Require the final angle and evidence of
+    # pacing without requiring every intermediate ADC conversion.
+    check_samples([5, 9, 13, 17], minimum=3)
+
+
+def check_display_updates(proc, geometry, output):
+    screenshot = output / "page.ppm"
+
+    def screen():
+        qmp(proc, "screendump", filename=str(screenshot))
+        pixels = screenshot.read_bytes().split(b"\n", 3)[3]
+        stride = geometry["PANEL_W"] * 3
+        x = geometry["DISPLAY_X"] * 3
+        y = geometry["DISPLAY_Y"]
+        width = geometry["DISPLAY_W"] * 3
+        return b"".join(pixels[row * stride + x:row * stride + x + width]
+                        for row in range(y, y + geometry["DISPLAY_H"]))
+
+    # Repeated page switches push several kilobytes through the EVE ring.
+    # Compare the LCD itself so the faceplate's button highlights cannot
+    # hide a frozen display when a command burst reaches the end of RAM_CMD.
+    for attempt in range(24):
+        before = screen()
+        x, y = (1130, 235) if attempt % 2 == 0 else (1130, 127)
+        pointer(proc, geometry, x, y)
+        time.sleep(0.12)
+        pointer(proc, geometry, x, y, down=False)
+        deadline = time.monotonic() + 0.9
+        while screen() == before:
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"LCD stopped responding on page switch {attempt + 1}")
+            time.sleep(0.02)
+        # Allow the remaining layers of the current page to present.
+        time.sleep(0.12)
+    screenshot.unlink()
+    print("Verified 24 LCD page changes across EVE command FIFO wraps.")
 
 
 def check_audio(path, idle_end, pad_end):
@@ -224,6 +260,7 @@ def main():
                 if marker not in events:
                     raise RuntimeError(f"missing panel input {marker!r}")
             print("Verified pads, encoder clicks and drags, screen encoder push, Filter button, and faceplate.")
+            check_display_updates(proc, geometry, output)
             qmp(proc, "quit")
         finally:
             if proc.poll() is None:

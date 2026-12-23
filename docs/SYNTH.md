@@ -45,7 +45,7 @@ When launching from another directory, set `PLAY_SYNTH_SKIN_PATH` to the absolut
 python3 tests/synth/trace-boot.py .build/firmware/synth.bin .build/synth-card.img
 ```
 
-The test checks stock firmware boot, pad presses and releases, the screen encoder position, and the ADC samples during a parameter knob drag. It writes the final display snapshot, a faceplate screenshot, and a 44.1 kHz stereo WAV under `.build/synth-boot-*/`, and checks that quiet idle output is followed by audible PCM after the press.
+The test checks stock firmware boot, pad presses and releases, the screen encoder position, and the ADC samples during a parameter knob drag. It also switches between firmware pages repeatedly to check that the display keeps responding when the EVE command FIFO wraps. It writes the final display snapshot, a faceplate screenshot, and a 44.1 kHz stereo WAV under `.build/synth-boot-*/`, and checks that quiet idle output is followed by audible PCM after the press.
 
 The hardware probe exercises GPT1 compare, the GPIO2 ready interrupt, LPSPI4 pad packets, and one RGB write independently of the stock image. It requires `arm-none-eabi-gcc` and `arm-none-eabi-objcopy`.
 
@@ -57,4 +57,4 @@ python3 tests/synth/test-panel.py
 
 Synth uses the shared Cortex-M7 and EVE models with its raw image loaded at `0x60040000`. The main firmware runs unmodified. The companion MCU is modeled at its SWD, SRAM, flash controller, and pad interfaces. The stock updater sends its ordinary FTFA commands to virtual flash. At runtime, the model exchanges 60 pad states and indexed RGB values over LPSPI4. GPT1 compare interrupts drive deferred pad reads. The audio model consumes the stock SAI1 DMA ring and converts its signed Q31 samples to the shared 16-bit stereo output. The macOS command uses a shorter audio buffer for lower pad-to-sound latency.
 
-The EVE model presents frames at scanout boundaries derived from the firmware’s display timing. On macOS, pointer motion without a click or drag stays on the host. The emulator still runs the firmware’s audio engines on the emulated CPU, so larger chords and more demanding patches can overload it.
+The EVE model presents frames at scanout boundaries derived from the firmware’s display timing. Display updates redraw the LCD region, and input highlights trigger a faceplate redraw without waiting for the host’s display polling interval. On macOS, passive pointer motion stays on the host without taking QEMU’s main lock. The emulator still runs the firmware’s audio engines on the emulated CPU, so larger chords and more demanding patches can overload it.

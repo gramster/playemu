@@ -8,6 +8,7 @@
 #include "ui/console.h"
 #include "ui/vgafont.h"
 #include "qemu/error-report.h"
+#include "qemu/main-loop.h"
 #include "qemu/timer.h"
 #include "qemu/units.h"
 #include "play_skin.h"
@@ -51,6 +52,7 @@ struct PlaySkin {
     bool pad_active[160];
     bool button_active[12];
     QEMUTimer *rotary_timer;
+    QEMUBH *repaint_bh;
     int rotary_knob;
     int rotary_direction;
     bool rotary_active;
@@ -392,14 +394,10 @@ static void synth_skin_knob_highlight(uint32_t *dst, int stride, int x, int y,
     }
 }
 
-static void synth_skin_update(PlaySkin *s, uint32_t *dst, int stride)
+static void synth_skin_draw_lcd(PlaySkin *s, uint32_t *dst, int stride)
 {
     QEMU_BUILD_BUG_ON(SYNTH_DISPLAY_W != EVE_W || SYNTH_DISPLAY_H != EVE_H);
 
-    for (int y = 0; y < SYNTH_PANEL_H; y++) {
-        memcpy(dst + y * stride, s->background_argb + y * SYNTH_PANEL_W,
-               SYNTH_PANEL_W * sizeof(*dst));
-    }
     for (int y = 0; y < SYNTH_DISPLAY_H; y++) {
         for (int x = 0; x < SYNTH_DISPLAY_W; x++) {
             const uint8_t *p = &s->screen[(y * EVE_W + x) * 3];
@@ -408,6 +406,15 @@ static void synth_skin_update(PlaySkin *s, uint32_t *dst, int stride)
                 (uint32_t)p[1] << 8 | p[2];
         }
     }
+}
+
+static void synth_skin_update(PlaySkin *s, uint32_t *dst, int stride)
+{
+    for (int y = 0; y < SYNTH_PANEL_H; y++) {
+        memcpy(dst + y * stride, s->background_argb + y * SYNTH_PANEL_W,
+               SYNTH_PANEL_W * sizeof(*dst));
+    }
+    synth_skin_draw_lcd(s, dst, stride);
     for (unsigned i = 0; i < SYNTH_PAD_ROWS * SYNTH_PAD_COLS; i++) {
         const uint8_t *led = s->leds + i * 3;
         if (!(led[0] || led[1] || led[2] || s->pad_active[i])) {
@@ -477,7 +484,8 @@ static void play_skin_update(void *opaque)
 {
     PlaySkin *s = opaque;
     DisplaySurface *surface = qemu_console_surface(s->con);
-    if (!s->dirty || !surface || surface_bits_per_pixel(surface) != 32) {
+    if ((!s->dirty && !s->eve_dirty) || !surface ||
+        surface_bits_per_pixel(surface) != 32) {
         return;
     }
     if (s->eve_dirty) {
@@ -486,8 +494,16 @@ static void play_skin_update(void *opaque)
     uint8_t *base = surface_data(surface);
     int stride = surface_stride(surface) / 4;
     if (s->synth && s->background_argb) {
-        synth_skin_update(s, (uint32_t *)base, stride);
-        s->dirty = false;
+        uint32_t *dst = (uint32_t *)base;
+
+        if (s->dirty) {
+            s->dirty = false;
+            synth_skin_update(s, dst, stride);
+        } else {
+            synth_skin_draw_lcd(s, dst, stride);
+            dpy_gfx_update(s->con, SYNTH_DISPLAY_X, SYNTH_DISPLAY_Y,
+                           SYNTH_DISPLAY_W, SYNTH_DISPLAY_H);
+        }
         return;
     }
     if (!s->background_argb) {
@@ -577,9 +593,17 @@ static void play_skin_update(void *opaque)
     s->dirty = false;
 }
 
+static void play_skin_request_update(PlaySkin *s)
+{
+    s->dirty = true;
+    if (s->repaint_bh) {
+        qemu_bh_schedule(s->repaint_bh);
+    }
+}
+
 static void play_skin_invalidate(void *opaque)
 {
-    ((PlaySkin *)opaque)->dirty = true;
+    play_skin_request_update(opaque);
 }
 
 static const GraphicHwOps play_skin_ops = {
@@ -591,7 +615,7 @@ static void play_skin_rotary_timeout(void *opaque)
 {
     PlaySkin *s = opaque;
     s->rotary_active = false;
-    s->dirty = true;
+    play_skin_request_update(s);
 }
 
 static PlaySkin *play_skin_create(DeviceState *owner, const char *path,
@@ -665,7 +689,10 @@ static PlaySkin *play_skin_create(DeviceState *owner, const char *path,
     s->background = NULL;
     s->con = graphic_console_init(owner, 0, &play_skin_ops, s);
     qemu_console_resize(s->con, width, view_height);
-    s->dirty = true;
+    if (synth) {
+        s->repaint_bh = qemu_bh_new(play_skin_update, s);
+    }
+    play_skin_request_update(s);
     return s;
 }
 
@@ -684,7 +711,7 @@ void play_skin_synth_led(PlaySkin *s, unsigned pad, const uint8_t rgb[3])
 {
     if (s && s->synth && pad < SYNTH_PAD_ROWS * SYNTH_PAD_COLS) {
         memcpy(s->leds + pad * 3, rgb, 3);
-        s->dirty = true;
+        play_skin_request_update(s);
     }
 }
 
@@ -696,7 +723,10 @@ void play_skin_eve_swap(PlaySkin *s, const uint8_t *mem, unsigned dl_bytes)
     for (unsigned i = 0; i < s->dl_words; i++) {
         s->dl[i] = play_skin_word(mem + 0x300000 + i * 4);
     }
-    s->eve_dirty = s->dirty = true;
+    s->eve_dirty = true;
+    if (s->repaint_bh) {
+        qemu_bh_schedule(s->repaint_bh);
+    }
 }
 
 void play_skin_set_font(PlaySkin *s, unsigned handle, unsigned source,
@@ -723,25 +753,33 @@ void play_skin_leds(PlaySkin *s, const uint8_t rgb[322 * 3])
 void play_skin_pad(PlaySkin *s, int pad, bool down)
 {
     if (!s || (unsigned)pad >= 160) return;
-    s->pad_active[pad] = down;
-    s->dirty = true;
+    if (s->pad_active[pad] != down) {
+        s->pad_active[pad] = down;
+        play_skin_request_update(s);
+    }
 }
 
 void play_skin_button(PlaySkin *s, unsigned channel, bool down)
 {
     if (!s || channel >= 12) return;
-    s->button_active[channel] = down;
-    s->dirty = true;
+    if (s->button_active[channel] != down) {
+        s->button_active[channel] = down;
+        play_skin_request_update(s);
+    }
 }
 
 void play_skin_rotary(PlaySkin *s, int knob, int direction, bool held)
 {
     if (!s || knob < -1 || knob >= 15 || !direction) return;
+    bool changed = !s->rotary_active || s->rotary_knob != knob ||
+                   s->rotary_direction != direction;
     s->rotary_knob = knob;
     s->rotary_direction = direction;
     s->rotary_active = true;
     s->rotary_held = held;
-    s->dirty = true;
+    if (changed) {
+        play_skin_request_update(s);
+    }
     if (held) {
         timer_del(s->rotary_timer);
     } else {

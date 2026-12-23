@@ -467,6 +467,9 @@ typedef struct SynthPanel {
     uint64_t keyboard_pads;
     uint64_t latched_pads;
     QEMUTimer *touch_timer;
+    QEMUTimer *encoder_push_timer;
+    bool encoder_push;
+    bool rotary_dragged;
     int64_t next_knob_step_ms;
     int pending_knob;
     int pending_steps;
@@ -3944,6 +3947,13 @@ static const MemoryRegionOps play_rt_dma_ops = {
     .valid.max_access_size = 4,
 };
 
+static bool play_rt_button_is_down(PlayRTMachine *s, int channel)
+{
+    return (channel == 6 && s->synth_panel.encoder_push) ||
+           play_button_active(s->held_button, s->latched_buttons,
+                              s->shift_down, channel);
+}
+
 static uint64_t play_rt_gpio1_read(void *opaque, hwaddr offset, unsigned size)
 {
     PlayRTMachine *s = opaque;
@@ -3959,8 +3969,7 @@ static uint64_t play_rt_gpio1_read(void *opaque, hwaddr offset, unsigned size)
                         (((s->gpio2_regs[0] >> 17) & 1) << 3);
         value |= 1u << 14;
         int channel = play_button_channel_for_code(code);
-        if (play_button_active(s->held_button, s->latched_buttons,
-                               s->shift_down, channel)) {
+        if (play_rt_button_is_down(s, channel)) {
             value &= ~(1u << 14);
             if (s->button_sample_logs++ < 8) {
                 qemu_log_mask(LOG_UNIMP,
@@ -4223,9 +4232,15 @@ static int synth_input_button_at(int x, int y)
 
 static void synth_input_refresh_button(PlayRTMachine *s, unsigned button)
 {
-    play_skin_button(play_skin, button,
-        play_button_active(s->held_button, s->latched_buttons,
-                           s->shift_down, button));
+    play_skin_button(play_skin, button, play_rt_button_is_down(s, button));
+}
+
+static void synth_input_release_encoder_push(void *opaque)
+{
+    PlayRTMachine *s = opaque;
+
+    s->synth_panel.encoder_push = false;
+    synth_input_refresh_button(s, 6);
 }
 
 static void synth_input_release_touch(void *opaque)
@@ -4384,15 +4399,42 @@ static void synth_input_motion(PlayRTMachine *s, InputMoveEvent *move)
 
 static void synth_input_drag(PlayRTMachine *s)
 {
+    SynthPanel *panel = &s->synth_panel;
+    const int pixels_per_detent = 18;
+
     if (!s->gesture_active) {
         return;
     }
-    int target = play_rotary_drag_steps(s->pointer_x, s->pointer_y,
-                                        s->gesture_x, s->gesture_y);
-    int steps = target - s->gesture_steps;
-    if (steps > 0) {
-        synth_input_rotate(s, s->gesture_knob, steps * s->gesture_direction);
-        s->gesture_steps = target;
+    int dx = s->pointer_x - s->gesture_x;
+    int dy = s->pointer_y - s->gesture_y;
+    if (MAX(abs(dx), abs(dy)) >= 7) {
+        panel->rotary_dragged = true;
+    }
+    int steps = dx / pixels_per_detent;
+    if (steps) {
+        s->gesture_x += steps * pixels_per_detent;
+        synth_input_rotate(s, s->gesture_knob, steps);
+    }
+}
+
+static void synth_input_finish_rotary(PlayRTMachine *s)
+{
+    SynthPanel *panel = &s->synth_panel;
+
+    synth_input_drag(s);
+    s->gesture_active = false;
+    if (panel->rotary_dragged) {
+        play_skin_rotary_release(play_skin);
+    } else if (s->gesture_direction) {
+        synth_input_rotate(s, s->gesture_knob, s->gesture_direction);
+    } else {
+        /* A center click is known only on release. Keep the resulting
+         * push active long enough for the firmware's button scan. */
+        panel->encoder_push = true;
+        s->button_sample_logs = 0;
+        synth_input_refresh_button(s, 6);
+        timer_mod(panel->encoder_push_timer,
+                  qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 100);
     }
 }
 
@@ -4446,25 +4488,22 @@ static void synth_input_button(PlayRTMachine *s, InputBtnEvent *event)
             synth_input_refresh_button(s, released);
         }
         if (s->gesture_active) {
-            synth_input_drag(s);
-            s->gesture_active = false;
-            play_skin_rotary_release(play_skin);
+            synth_input_finish_rotary(s);
         }
         return;
     }
-    if (knob >= 0 || (encoder && !encoder_push)) {
+    if (knob >= 0 || encoder) {
         int center = encoder ? SYNTH_ENCODER_X :
                      SYNTH_KNOB_X + (knob % 5) * SYNTH_KNOB_STEP_X;
         s->gesture_active = true;
         s->gesture_knob = knob;
-        s->gesture_steps = 1;
-        s->gesture_direction = x < center ? -1 : 1;
+        s->gesture_direction = encoder_push ? 0 : (x < center ? -1 : 1);
+        panel->rotary_dragged = false;
         if (panel->pending_knob != knob) {
             panel->pending_steps = 0;
         }
         s->gesture_x = x;
         s->gesture_y = y;
-        synth_input_rotate(s, knob, s->gesture_direction);
     } else if (pad >= 0) {
         s->held_code = pad + 1;
         synth_input_update_pad(s, pad);
@@ -5136,6 +5175,8 @@ static void play_rt_common_init(MachineState *machine, hwaddr image_base)
         panel->spi.transfer = synth_panel_transfer;
         panel->touch_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL,
                                           synth_input_release_touch, s);
+        panel->encoder_push_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL,
+                                                 synth_input_release_encoder_push, s);
         s->i2c[0].touch_present = s->i2c[1].touch_present = true;
         for (unsigned knob = 0; knob < ARRAY_SIZE(s->knob_phase); knob++) {
             synth_input_set_knob_phase(s, knob, 0);
@@ -5269,6 +5310,7 @@ static void play_rt_finalize(Object *obj)
     timer_free(s->usb1_host_timer);
     timer_free(s->synth_panel.ready_timer);
     timer_free(s->synth_panel.touch_timer);
+    timer_free(s->synth_panel.encoder_push_timer);
     timer_free(s->gpt1_compare_timer);
     timer_free(s->lpspi3.eve_swap_timer);
     g_free(s->lpspi3.eve_mem);

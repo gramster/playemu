@@ -68,24 +68,32 @@ def check_screen_encoder(proc, geometry):
         x = center + direction * (push_half + 4)
         start = position()
         pointer(proc, geometry, x, y)
-        pointer(proc, geometry, x, y, down=False)
+        expect_turn(start, 0)
+        pointer(proc, geometry, x + 2, y, down=False)
         expect_turn(start, direction)
 
+        # Start on either side and drag against the click direction.
         start = position()
         pointer(proc, geometry, x, y)
-        # Cross onto the opposite half, then move back to the press point.
-        # Further movement should keep the direction set on mouse-down.
         pointer(proc, geometry, x - direction * 37, y, event=None)
-        expect_turn(start, 3 * direction)
-        pointer(proc, geometry, x, y, event=None)
-        expect_turn(start, 3 * direction)
-        pointer(proc, geometry, x, y + 56, down=False)
-        expect_turn(start, 4 * direction)
+        expect_turn(start, -2 * direction)
+        pointer(proc, geometry, x + direction * 19, y, down=False)
+        expect_turn(start, direction)
 
     start = position()
     pointer(proc, geometry, center, y)
-    time.sleep(0.15)
+    pointer(proc, geometry, center + 37, y, event=None)
+    expect_turn(start, 2)
+    pointer(proc, geometry, center - 37, y, down=False)
+    expect_turn(start, -2)
+
+    start = position()
+    pointer(proc, geometry, center + push_half + 4, y)
+    pointer(proc, geometry, center + push_half + 4, y + 50, down=False)
+    expect_turn(start, 0)
+    pointer(proc, geometry, center, y)
     pointer(proc, geometry, center, y, down=False)
+    time.sleep(0.14)
     expect_turn(start, 0)
     pointer(proc, geometry, center, y, event="wheel-up")
     pointer(proc, geometry, center, y, event="wheel-up", down=False)
@@ -127,9 +135,15 @@ def check_parameter_knob(proc, geometry):
             pointer(proc, geometry, x, y, down=False)
             expect_rotation(direction)
         pointer(proc, geometry, x, y)
-        pointer(proc, geometry, x - direction * 56, y, down=False)
-        expect_rotation(4 * direction)
-    print("Verified a full turn in both directions with uniform firmware encoder steps.")
+        pointer(proc, geometry, x - direction * 37, y, event=None)
+        expect_rotation(-2 * direction)
+        pointer(proc, geometry, x + direction * 19, y, down=False)
+        expect_rotation(3 * direction)
+
+    pointer(proc, geometry, center, y)
+    pointer(proc, geometry, center - 37, y, down=False)
+    expect_rotation(-2)
+    print("Verified uniform firmware encoder steps and direction changes during a drag.")
 
 
 def check_display_updates(proc, geometry, output):

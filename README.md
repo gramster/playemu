@@ -1,13 +1,18 @@
 # PlayEmu
 
-PlayEmu runs Polyend Play K66, Play RT, and Play+ firmware in a custom QEMU
-machine. The faceplate, EVE screen, LEDs, audio, controls, and input handling
-are native C code. **Running the emulator does not require Python.** Python is
-used by QEMU's build system and by optional diagnostic tests.
+PlayEmu runs Polyend Play and Play+ firmware in custom QEMU machines.
+The same build includes SynthEmu, experimental support for Polyend Synth.
+Both run stock firmware with an interactive faceplate, display, LEDs, and audio.
+
+- [Run PlayEmu](#run-playemu) for Play K66, Play RT, or Play+.
+- [Run SynthEmu](#run-synthemu) for Synth v2.0.1.
+
+QEMU and the faceplates run without a Python process. The build, test tools,
+and blank Synth SD image generator use Python.
 
 **Independent project.** PlayEmu is not affiliated with, endorsed by, or
-supported by Polyend. Polyend, Play, and Play+ are trademarks of Polyend. Their names are used
-here only to identify compatible hardware.
+supported by Polyend. Polyend, Play, and Play+ are trademarks of Polyend.
+Product names are used here only to identify compatible hardware.
 
 ![Moth running in the Play+ emulator with the native faceplate](docs/images/playemu-play-plus.png)
 
@@ -26,14 +31,12 @@ downloads them. All local firmware and SD files are ignored by Git.
 | `play-k66` | Cortex-M4F | Boots and accepts pads, buttons, encoders | System audio modeled | MIDI bridge available |
 | `play-rt` | Cortex-M7 | Boots and accepts pads, buttons, encoders | System audio modeled | MIDI bridge available |
 | `play-plus` | Cortex-M7 | Boots and accepts pads, buttons, encoders | System audio modeled | MIDI input and output tested |
+| `synth` (experimental) | Cortex-M7 | v2.0.1 boots to Oscillator with 60 pads and encoder input | Pad audio tested at 44.1 kHz stereo | Unverified |
 
-The three stock images reach their main screens on FAT32 cards in automated
-tests. A Play+ run also received MIDI notes from a Yamaha MODX through
-CoreMIDI. These results do not validate timing or all hardware behavior. The
-15 knob graphics are still placeholders. See [boot milestones](BOOT_MILESTONES.md)
-for detailed evidence and limitations.
-
-**Experimental Synth support** boots owner-supplied Polyend Synth v2.0.1 firmware with an interactive faceplate, mouse and keyboard input, and audio. See [Synth setup and audio verification](docs/SYNTH.md).
+The three Play stock images reach their main screens on FAT32 cards in
+automated tests. A Play+ run also received MIDI notes from a Yamaha MODX
+through CoreMIDI. See the [Play boot milestones](BOOT_MILESTONES.md) and
+[Synth verification](docs/SYNTH.md#verify-boot-and-pad-audio).
 
 ## Build from a clean checkout
 
@@ -78,12 +81,11 @@ make build
 make .build/ppf-extract
 ```
 
-The Linux launcher uses QEMU's SDL display and PulseAudio. On macOS it uses
-the Cocoa display and CoreAudio. The QEMU machine code is portable; the
-current launcher and folder backed SD workflow are tested on macOS and use
-Bash on Linux. A Windows launcher and installer have not been produced.
+The Play launcher uses Cocoa and Core Audio on macOS, and SDL and PulseAudio
+on Linux. SynthEmu has been tested on macOS and has a separate Linux QEMU
+command in its guide.
 
-## Run
+## Run PlayEmu
 
 Select a firmware image you own. `.bin` and `.elf` images run directly. A
 Polyend `.ppf` is extracted by the included **C** tool on launch; the resulting
@@ -133,7 +135,23 @@ The CLI overrides menu settings without changing them:
 ./run-panel.sh play-rt --no-audio --headless
 ```
 
-## SD folders and images
+## Run SynthEmu
+
+SynthEmu uses the `synth` QEMU machine. Follow the [SynthEmu guide](docs/SYNTH.md#build-and-run)
+to extract your `Synth_v2.0.1.psf`, create a blank FAT32 card image, and launch
+the faceplate on macOS or Linux. Run those commands directly with QEMU.
+`run-panel.sh`, `make panel`, and `make menu` select Play models.
+
+After the virtual grid update finishes, click a pad or press a number key to
+play a note. Click an encoder half for one step, or drag horizontally from
+anywhere on the encoder to turn in either direction. The [Synth controls](docs/SYNTH.md#controls)
+cover the screen encoder push, scrolling, and keyboard input.
+
+## PlayEmu SD folders and images
+
+SynthEmu takes a [raw FAT32 card image](docs/SYNTH.md#using-your-own-synth-card)
+directly in its QEMU launch command. The folder import and write-back options
+below belong to the Play launcher.
 
 Raw third-party RT/Play+ application images may expect the clock state left
 by the device bootloader. For Moth development images, opt in to that handoff
@@ -170,7 +188,10 @@ To build an image manually:
   --firmware /path/to/custom.bin
 ```
 
-## Faceplate controls
+## PlayEmu faceplate controls
+
+See [SynthEmu controls](docs/SYNTH.md#controls) for its horizontal encoder drags,
+60-pad grid, and keyboard bindings.
 
 - Left click and hold a pad or button to press it. Right click toggles a
   latch; right click again or press Escape to release it. Pressed or latched
@@ -199,6 +220,9 @@ bar remains reachable. See
 [skin measurements](skin/README.md).
 
 ## Audio and MIDI
+
+SynthEmu uses its QEMU audio backend and has a [pad-audio verification test](docs/SYNTH.md#verify-boot-and-pad-audio).
+The USB MIDI bridge instructions below are for Play models.
 
 System audio is enabled by default; pass `--no-audio` if no output device is
 available. The project previously verified clean, correct-speed stock audio
@@ -236,12 +260,13 @@ owner content or a custom firmware and are described in
 [debugging](DEBUGGING.md). Factory downloads and generated images stay in
 ignored directories and must never be added to Git.
 
-The launcher forwards arguments after `--` to QEMU. Examples for GDB,
-logging, EVE snapshots, and QMP are in [DEBUGGING.md](DEBUGGING.md).
+For Synth, run the [stock firmware and pad-audio test](docs/SYNTH.md#verify-boot-and-pad-audio)
+or the independent panel probe. See [debugging](DEBUGGING.md) for logs, EVE
+snapshots, QMP, and GDB on either emulator.
 
 ## Source layout
 
-- `qemu/play_ce.c`: K66, RT and Play+ machines and peripheral models.
+- `qemu/play_ce.c` defines the Play K66, Play RT, Play+, and Synth machines and peripherals.
 - `qemu/play_skin.c`: native faceplate, EVE renderer and LED composite.
 - `run-panel.sh`, `sd-folder.sh`, `mk-sd.sh`: launch, SD folder import and
   write-back.

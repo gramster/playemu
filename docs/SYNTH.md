@@ -1,21 +1,26 @@
-# Polyend Synth emulation
+# SynthEmu
 
-PlayEmu's experimental `synth` machine boots an owner-supplied Synth v2.0.1 firmware image to the Oscillator screen. The full faceplate displays the firmware screen and all 60 pad colors. Its artwork is drawn from front-panel reference geometry and carries no Polyend logo.
-
-The repository does not include firmware, card contents, or audio captures. The instructions below use an empty test card. For scenes or presets, use a FAT32 MBR image from your own Synth card.
+SynthEmu runs owner-supplied Polyend Synth v2.0.1 firmware in PlayEmu's
+experimental `synth` QEMU machine. Its faceplate includes the stock LCD,
+60 pads and their LEDs, 15 parameter encoders, and the large screen encoder.
+For Play and Play+, use the [PlayEmu launcher](../README.md#run-playemu).
 
 ## Build and run
 
-Run from the repository root. Use `make build` after checking out this branch so QEMU includes the Synth machine.
+Run these commands from the repository root after installing the
+[build dependencies](../README.md#build-from-a-clean-checkout). Supply your
+own `Synth_v2.0.1.psf` update file. The extractor checks the Intel HEX
+records and writes `.build/firmware/synth.bin`. The blank card generator uses
+Python 3.9 or newer.
 
 ```sh
 make build .build/ppf-extract
 mkdir -p .build/firmware
 .build/ppf-extract "/path/to/Synth_v2.0.1.psf" .build/firmware
-python3 make_test_sd.py .build/synth-card.img
+test -e .build/synth-card.img || python3 make_test_sd.py .build/synth-card.img
 ```
 
-On macOS, launch the window with Core Audio. Wait for the grid update to finish, then click a pad or use the number keys once the Oscillator screen appears.
+### macOS
 
 ```sh
 PLAY_AUDIO_PREFILL=4096 .qemu-src/build/qemu-system-arm \
@@ -26,18 +31,61 @@ PLAY_AUDIO_PREFILL=4096 .qemu-src/build/qemu-system-arm \
   -drive if=sd,format=raw,file=.build/synth-card.img,snapshot=on
 ```
 
-On Linux, use `-display sdl` and `-audiodev pa,id=synth`. That host configuration has yet to be verified for Synth. The stock image programs the virtual grid at startup. The progress display can take about a minute on the tested Mac. The SD overlay keeps the base card image read-only from the guest's perspective, and changes are discarded when QEMU exits.
+Wait for the grid update to finish. It can take about a minute on the tested
+Mac. When the Oscillator screen appears, click a pad or press a number key to
+hear a note. The window opens at a whole-number scale when space permits.
+Drag an edge to resize, or press Control–Command–F for fullscreen. Cocoa
+scales the LCD and faceplate together and leaves the pointer free.
 
-On macOS, the window opens at the largest whole-number scale that fits the visible desktop. Drag an edge to snap to another scale, or press Control–Command–F for fullscreen. The native 320 × 240 LCD and the rest of the faceplate scale together in Mac backing pixels. On a desktop too small for 1×, the window fits available space. The pointer remains visible and can leave the window normally.
+### Linux
+
+The equivalent launch uses SDL and PulseAudio. This configuration is
+untested for SynthEmu.
+
+```sh
+.qemu-src/build/qemu-system-arm \
+  -M synth,audiodev=synth -audiodev pa,id=synth \
+  -display sdl -serial none -monitor none \
+  -kernel .build/firmware/synth.bin \
+  -drive if=sd,format=raw,file=.build/synth-card.img,snapshot=on
+```
+
+## Using your own Synth card
+
+The blank card is enough to boot and play. To load your own scenes or
+presets, substitute the path to a raw SD image with an MBR and FAT32
+partition in the `-drive` option. The Play launcher's folder import and
+factory ZIP options are specific to Play.
+
+With `snapshot=on`, QEMU sends guest writes to a temporary overlay and
+discards them on exit. To keep Synth edits, make a separate working copy of
+your card image, point QEMU at that copy, and remove `,snapshot=on`.
+Use one emulator at a time per writable image.
 
 ## Controls
 
-- Click a pad or button to press it. Release the mouse button to release it. Right-click toggles a hold, and Escape clears latched controls.
-- Number keys `1` through `0` press the first ten pads. Keyboard Shift operates the faceplate Shift button. Pad presses use a fixed velocity input of 128.
-- Click the left half of any encoder to turn counterclockwise one step, or the right half to turn clockwise one step. Drag horizontally from anywhere on an encoder to turn it. Drag left to decrease or right to increase, and reverse direction during the same drag to turn back. The active direction lights orange.
-- Click the outlined center of the large screen encoder to push it. Scrolling over any encoder turns it.
+- Click and hold a pad or button to press it. Right-click toggles a hold, and
+  Escape clears latched controls.
+- Number keys `1` through `0` press the first ten pads. Keyboard Shift operates
+  the faceplate Shift button. Pad presses use a fixed velocity input of 128.
+- Click the left half of an encoder to turn counterclockwise one step or the
+  right half to turn clockwise. The step happens when you release the click.
+- Start a horizontal drag anywhere on an encoder, including its center. Move
+  left to decrease the value or right to increase it. You can reverse
+  direction during the same drag. The active side lights orange.
+- Click the outlined center of the large screen encoder to push it. Scroll
+  over any encoder to turn it.
 
-When launching from another directory, set `PLAY_SYNTH_SKIN_PATH` to the absolute path of `skin/synth-faceplate.rgb.zlib`. The artwork is an included asset. If you change the layout, regenerate it on macOS with `swift -module-cache-path .build/swift-cache skin/build_synth_art.swift | python3 skin/pack_synth_art.py`.
+## Troubleshooting
+
+- If the window shows only the LCD, launch from the repository root or set
+  `PLAY_SYNTH_SKIN_PATH` to the absolute path of `skin/synth-faceplate.rgb.zlib`.
+  See the [faceplate notes](../skin/README.md#synth-faceplate) to regenerate the
+  artwork.
+- If a parameter knob's first step after a pause has no effect, try one more
+  step. The stock firmware can ignore the first step after idle.
+- If audio breaks up on a heavy patch or chord, try fewer simultaneous notes.
+  The stock audio engines run on the emulated Cortex-M7.
 
 ## Verify boot and pad audio
 
@@ -57,4 +105,4 @@ python3 tests/synth/test-panel.py
 
 Synth uses the shared Cortex-M7 and EVE models with its raw image loaded at `0x60040000`. The main firmware runs unmodified. The companion MCU is modeled at its SWD, SRAM, flash controller, and pad interfaces. The stock updater sends its ordinary FTFA commands to virtual flash. At runtime, the model exchanges 60 pad states and indexed RGB values over LPSPI4. GPT1 compare interrupts drive deferred pad reads. The audio model consumes the stock SAI1 DMA ring and converts its signed Q31 samples to the shared 16-bit stereo output. The macOS command uses a shorter audio buffer for lower pad-to-sound latency.
 
-The EVE model presents frames at scanout boundaries derived from the firmware’s display timing. Display updates redraw the LCD region, and input highlights trigger a faceplate redraw without waiting for the host’s display polling interval. On macOS, passive pointer motion stays on the host without taking QEMU’s main lock. The emulator still runs the firmware’s audio engines on the emulated CPU, so larger chords and more demanding patches can overload it.
+The EVE model presents frames at scanout boundaries derived from the firmware’s display timing. Display updates redraw the LCD region, and input highlights trigger a faceplate redraw without waiting for the host’s display polling interval. On macOS, passive pointer motion stays on the host without taking QEMU’s main lock.

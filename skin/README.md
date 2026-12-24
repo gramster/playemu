@@ -1,4 +1,6 @@
-# Measured Play faceplate
+# Emulator faceplates
+
+## Play faceplate
 
 The faceplate uses the user's 2304×1692 line screenshot as a **geometry
 reference** and the 1350×1003 Play photo as a **color and material reference**.
@@ -56,3 +58,24 @@ LED colors, pressed and latched pad and button accents, and temporary encoder
 turn highlights are composited by QEMU. Holding computer Shift lights the
 faceplate Shift button. The outlined center of the main encoder lights while
 its push switch is held.
+
+## Synth faceplate
+
+SynthEmu uses [synth-faceplate.rgb.zlib](synth-faceplate.rgb.zlib), a
+1200×884 faceplate with a native 320×240 LCD and a 12×5 pad grid. The
+[shared layout header](../qemu/synth-panel-layout.h) defines the geometry
+used by the artwork generator, input hit testing, and runtime rendering.
+The encoder guides mark click regions. Horizontal drag direction follows
+the pointer movement.
+
+After editing the layout or artwork, regenerate the bundled skin from the
+repository root on macOS:
+
+```sh
+mkdir -p .build/swift-cache
+swift -module-cache-path .build/swift-cache skin/build_synth_art.swift \
+  | python3 skin/pack_synth_art.py
+```
+
+For normal operation, use the bundled asset and the
+[SynthEmu launch guide](../docs/SYNTH.md#build-and-run).

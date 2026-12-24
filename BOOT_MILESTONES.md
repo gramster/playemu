@@ -1,4 +1,7 @@
-# Stock firmware boot milestones
+# Play stock firmware boot milestones
+
+This file describes Play and Play+ firmware. For Synth v2.0.1 boot and input
+verification, see the [SynthEmu guide](docs/SYNTH.md#verify-boot-and-pad-audio).
 
 The local fixture builder checks the SHA-256 of each vendor update before
 extracting images. The firmware files and extracted binaries stay outside Git.
@@ -10,7 +13,7 @@ extracting images. The firmware files and extracted binaries stay outside Git.
 | `play-plus` | Play+ 1.3.0 | `0x60030000` | `0x20060000` | `0x6003032d` | 1444452 |
 
 The generated `.build/firmware/manifest.json` also records the exact source
-and extracted-image hashes. `make -C emulator fixtures` regenerates and
+and extracted-image hashes. `make fixtures` regenerates and
 validates it from locally supplied update files.
 
 ## Observed milestones
@@ -24,7 +27,7 @@ channel 1 into I2S0 TDR0 at `0x4002f022`; a 44.1 kHz half-buffer timer
 advances the source address and raises IRQ1. The stock handler runs. The image
 then writes the SGTL5000 initialization sequence on I2C0 and accesses I2C2
 targets at addresses `0x34` and `0x28`. Both ADCs complete calibration and
-ADC1 produces conversion-ready status. `make -C emulator smoke` checks the
+ADC1 produces conversion-ready status. `make smoke` checks the
 watchdog, both I2C controllers, first audio IRQ, codec write, and ADC1
 conversion. The SPI2 model handles FT81x transactions through GPIOD pin 15
 chip select. The stock image reads `REG_ID=0x7c`, configures the display, and
@@ -40,14 +43,14 @@ parser records `CMD_SETFONT2` (`0xffffff3b`) font metadata and recognizes
 coprocessor generates display-list words, so stock firmware can cache its
 text and graphics in RAM_G. The
 second swap on every board contains the same 136-byte display list, with
-bitmap setup, a bitmap draw, and text command. `make -C emulator smoke` checks K66's
+bitmap setup, a bitmap draw, and text command. `make smoke` checks K66's
 post-swap SDHC checkpoint and the second command swap on all three boards. These are boot
 checkpoints; I2C target register contents,
 audio samples, ADC values, and full EVE pixels remain incomplete. The
 command interpreter skips `CMD_SETBITMAP` side effects; the headless renderer
 supports the observed bitmap, text, line, and rectangle paths but not the
 complete EVE graphics pipeline.
-`make -C emulator frames` captures EVE RAM_G and RAM_DL at the second swap,
+`make frames` captures EVE RAM_G and RAM_DL at the second swap,
 renders the observed L8 bitmap path, and verifies identical nonblack
 320×240 pixels on all three stock images. The common pixel SHA-256 is
 `88c5be96f76f7c05db02d75817e4617500b52b87d35ab995e5d5bc807fcec169`.
@@ -72,7 +75,7 @@ clock bits do not match QEMU's standard SDHCI clock bits. The machine now
 retains its verified no-card register path and selects QEMU's card-backed
 controller when `-drive if=sd` is supplied. Its adapter supplies the NXP
 clock-stable status, maps the clock enable, and connects K66 IRQ81 or RT
-USDHC1 IRQ110. `make -C emulator card-smoke` gives each board a blank 64 MiB
+USDHC1 IRQ110. `make card-smoke` gives each board a blank 64 MiB
 card: all three send CMD0, CMD8, CMD55/ACMD41, CMD2, CMD3, CMD9, CMD7,
 CMD55/ACMD51, CMD6, CMD16, and CMD17.
 The adapter returns a nonzero PIO watermark where QEMU's eSDHC model reports
@@ -82,7 +85,7 @@ reset, but QEMU clears it during reset. Retaining the guest setting lets CMD0
 complete. RT USDHC also uses MIX_CTRL at offset `0x48` for DMA, block, and read
 flags, whereas QEMU's generic SDHCI model expects those flags in XFERTYP at
 `0x0c`; the adapter translates the low six bits. Both RT images now complete
-ADMA transfers and issue CMD17 and CMD24. `make -C emulator fat32-smoke` gives
+ADMA transfers and issue CMD17 and CMD24. `make fat32-smoke` gives
 each stock image a fresh, writable 64 MiB MBR/FAT32 card and verifies that it
 creates `FIRMWARE`, `SAMPLES`, and `PROJECTS` in the root directory. Play+ also
 creates `PATCHES`. All three have therefore mounted and written to emulated
@@ -134,12 +137,12 @@ The first live input path now exists on all three boards. Number keys in the
 QEMU input stream enqueue press and release scancodes in the left TCA8418
 model. K66's PORTE.26 raises IRQ63, and the stock driver reads KEY_LCK_EC and
 KEY_EVENT_A over I2C0. RT's GPIO2.30 raises IRQ83 for the equivalent LPI2C1
-path. `make -C emulator input-smoke` verifies both events, a new EVE swap,
+path. `make input-smoke` verifies both events, a new EVE swap,
 and no reset request on all three machines. This is an initial keyboard route,
 not yet the complete Play control map. Moth's K66 160-pad mapping occurs
 byte-for-byte in all three stock firmware images. The unbranded graphic panel
 uses that mapping to convert 20 by 8 mouse positions to left or right TCA8418
-scancodes. `make -C emulator panel-input-smoke` confirms a press and release
+scancodes. `make panel-input-smoke` confirms a press and release
 on each keypad bus for K66, RT Play, and Play+. The live panel reads an
 atomically published EVE RAM_G/RAM_DL snapshot on each swap and uses the same
 headless renderer as the screenshot checks. The measured 1536×1128 faceplate
@@ -206,7 +209,7 @@ eDMA transmit channel 5 and receive channel 4 with LPSPI4 at `0x403a0064`.
 The emulator captures the transmit buffer, decodes the green-blue-red wire
 order into RGB, advances the DMA descriptors, and raises the stock completion
 interrupt (IRQ0 on K66, IRQ4 on RT). The faceplate tints each pad using its
-two physical LEDs. `make -C emulator led-smoke` checks that all three images
+two physical LEDs. `make led-smoke` checks that all three images
 produce the same frame with 64/322 physical LEDs lit after mounting FAT32;
 its RGB SHA-256 is
 `3273c2a8bf8cf264dcb100c00669c365345e95b60df6b23d0fabec9fe960463f`.
@@ -224,7 +227,7 @@ Both K66 and RT DMA streams now feed QEMU's optional audio backend as signed
 16-bit stereo at 44.1 kHz. `audio-output-smoke` checks valid WAV output from
 all three boards; its empty FAT32 cards yield silence. An exit notifier closes
 the audio voice so QEMU writes the WAV length fields on shutdown.
-`make -C emulator sample-import-smoke` now checks all three stock images with
+`make sample-import-smoke` now checks all three stock images with
 a 44.1 kHz mono WAV in `/SAMPLES`. Each image reaches the stock browser,
 creates `/workspace/SAMPLES/000 TONE.WAV`, and copies all 88,200 PCM bytes
 exactly. The stock importer changes the RIFF length field by eight bytes. A Play+
@@ -232,7 +235,7 @@ trace around this operation recorded 205 CMD17 reads and 202 CMD24 writes
 without an SDHCI error. The earlier observation of a full `Loading samples`
 bar after 60 seconds did not reproduce with the corrected input sequence.
 This verifies sustained card writes and file import on all three boards.
-`make -C emulator sample-playback-smoke` reboots each imported card, presses
+`make sample-playback-smoke` reboots each imported card, presses
 the first step pad and the stock Play button, and records the audio backend.
 Each stock image produces 88,160 nonzero stereo frames; the first 44,100
 active frames contain 440 positive zero crossings, matching the one-second

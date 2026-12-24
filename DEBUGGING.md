@@ -1,7 +1,8 @@
-# Debugging Play firmware in PlayEmu
+# Debugging PlayEmu and SynthEmu
 
-The launcher passes every argument after `--` to QEMU. These commands use an
-owner-supplied firmware image and a local SD card; substitute your paths.
+The Play launcher passes every argument after `--` to QEMU. For SynthEmu,
+append QEMU arguments directly to the [Synth launch command](docs/SYNTH.md#build-and-run).
+Use your own firmware and a local card image.
 
 ## GDB and source symbols
 
@@ -9,8 +10,10 @@ Start QEMU paused at reset with its localhost GDB stub:
 
 ```sh
 ./run-panel.sh play-rt --firmware /path/to/my-play-rt.elf \
-  --sd /path/to/card.img -- -S -s
+  --sd /path/to/card.img -- -S -gdb tcp:127.0.0.1:1234
 ```
+
+For Synth, add `-S -gdb tcp:127.0.0.1:1234` to its direct QEMU command.
 
 In another terminal:
 
@@ -23,8 +26,9 @@ Use `break main`, `info registers`, `bt`, `x/32wx ADDRESS`, `stepi`, and
 source symbols; Polyend's release `.ppf` and extracted `.bin` files contain
 no debug symbols. For a custom image you can pass its ELF directly to the
 launcher. The K66 image base is `0x00000000`; RT Play starts at `0x60020000`
-and Play+ at `0x60030000`. Use `readelf -l` on the exact ELF to confirm its
-sections before adding symbols to a stripped image.
+and Play+ at `0x60030000`. Synth v2.0.1 loads at `0x60040000`. Use
+`readelf -l` on the exact ELF to confirm its sections before adding symbols
+to a stripped image.
 
 QEMU models instruction behavior, not physical Cortex pipeline timing, so
 instruction traces and wall-clock measurements are useful for finding
@@ -40,6 +44,9 @@ mkdir -p .build/debug
 ./run-panel.sh play-plus --firmware /path/to/PlayPlus_v1.3.0.ppf \
   -- -d unimp,guest_errors,int -D .build/debug/play-plus.log
 ```
+
+For Synth, add `-d unimp,guest_errors -D .build/debug/synth.log` to its launch
+command after creating `.build/debug`.
 
 `-d help` lists QEMU log categories. `unimp` includes EVE swap and display
 list checkpoints, keypad events, GPIO button mux polls, encoder steps, ADC
@@ -64,7 +71,9 @@ QEMU trace events can be enabled separately:
 The fixture tests in the [README](README.md#tests-and-debugging) are a
 repeatable way to confirm whether a change still boots all three stock
 images. `make panel-input-smoke` checks the control bus, while `make ui-smoke`
-checks the EVE main screen. Output remains in ignored `.build/frames/`.
+checks the EVE main screen. Play fixture output stays in `.build/frames/`.
+For Synth, use the [stock boot, encoder and audio test](docs/SYNTH.md#verify-boot-and-pad-audio)
+or the independent panel probe in that guide.
 
 ## QMP and display captures
 
@@ -92,7 +101,7 @@ PLAY_EVE_SNAPSHOT_LATEST=1 ./run-panel.sh play-rt
 The emulator writes a `*.latest.peve` snapshot at each swap. It contains
 1 MiB RAM_G plus 8 KiB RAM_DL, with a 12-byte header. `eve_frame.py` is an
 optional Python reference renderer for offline comparison; the interactive
-faceplate does not use it. The corresponding `*.latest.pled` file contains
+faceplate does not use it. For Play, the corresponding `*.latest.pled` file contains
 322 decoded RGB LEDs. Set `PLAY_EVE_SNAPSHOT_MAX=32` to keep the first 32
 swap files for startup sequence analysis.
 
